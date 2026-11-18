@@ -156,6 +156,12 @@ struct Args {
         help = "Also follow subdomains: bare -s for all, or a comma-separated list e.g. \"www,blog,docs\""
     )]
     subdomains: Option<String>,
+    #[arg(
+        long = "tor-proxy",
+        default_value = "socks5h://127.0.0.1:9050",
+        help = "SOCKS5 proxy for .onion URLs (Tor daemon: 9050, Tor Browser: 9150)"
+    )]
+    tor_proxy: String,
 }
 
 // Host matching policy determining which URLs are followed and downloaded
@@ -254,14 +260,31 @@ fn fmt_speed(bps: f64) -> String {
     }
 }
 
-// Normalize input URL: add https:// prefix if missing, then validate and return absolute URL
+// Normalize input URL: add scheme prefix if missing, then validate and return absolute URL
+// Bare .onion hosts default to http:// since onion services rarely use TLS
 fn normalize_url(input: &str) -> Result<String> {
     let s = if input.starts_with("http://") || input.starts_with("https://") {
         input.to_string()
     } else {
-        format!("https://{}", input)
+        let host = input.split('/').next().unwrap_or("");
+        let host = host.rsplit('@').next().unwrap_or(host);
+        let host = host.split(':').next().unwrap_or("");
+        let scheme = if host.to_ascii_lowercase().ends_with(".onion") {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{}://{}", scheme, input)
     };
     Ok(url::Url::parse(&s).context("Invalid URL")?.to_string())
+}
+
+// Check whether a URL points to a Tor hidden service
+fn is_onion_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| h.ends_with(".onion"))
 }
 
 // Resolve a relative href against a base URL, filtering out invalid/special URLs
@@ -385,7 +408,17 @@ fn extract_css_urls(css: &str) -> Vec<String> {
 }
 
 // Download a URL and return the response body and content-type header
-async fn download_url(client: &reqwest::Client, url: &str) -> Result<(Vec<u8>, String)> {
+// .onion URLs are fetched through the Tor proxy client, everything else directly
+async fn download_url(
+    client: &reqwest::Client,
+    onion_client: &reqwest::Client,
+    url: &str,
+) -> Result<(Vec<u8>, String)> {
+    let client = if is_onion_url(url) {
+        onion_client
+    } else {
+        client
+    };
     let resp = client
         .get(url)
         .header("Accept", "*/*")
@@ -625,6 +658,7 @@ async fn main() -> Result<()> {
         }
     );
     eprintln!("  {}out:{}    {}", DIM, RESET, args.output.display());
+    eprintln!("  {}tor:{}    {} (.onion)", DIM, RESET, args.tor_proxy);
     eprintln!();
 
     let out_dir = args.output.canonicalize().unwrap_or(args.output.clone());
@@ -632,6 +666,18 @@ async fn main() -> Result<()> {
     let client = reqwest::Client::builder()
         .user_agent("scrippiscrappa/0.1.0")
         .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
+        .build()?;
+
+    // Separate client routing .onion requests through the Tor SOCKS proxy.
+    // Tor circuits are slow, so this client gets a longer timeout.
+    let onion_client = reqwest::Client::builder()
+        .user_agent("scrippiscrappa/0.1.0")
+        .proxy(reqwest::Proxy::all(&args.tor_proxy).context("invalid --tor-proxy")?)
+        .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::limited(10))
         .gzip(true)
         .brotli(true)
@@ -683,8 +729,9 @@ async fn main() -> Result<()> {
                         state.active_tasks.fetch_add(1, Ordering::Relaxed);
 
                         // Clone all required data for the spawned task
-                        let (c, o, dm, s, tx, rtx, md, nl, successful_domains, retries) = (
+                        let (c, oc, o, dm, s, tx, rtx, md, nl, successful_domains, retries) = (
                             client.clone(),
+                            onion_client.clone(),
                             out_dir.join(&domain),
                             domain_match.clone(),
                             state.clone(),
@@ -707,7 +754,7 @@ async fn main() -> Result<()> {
                             let mut ct = String::new();
 
                             for attempt in 0..retries {
-                                match download_url(&c, &url).await {
+                                match download_url(&c, &oc, &url).await {
                                     Ok((b, ctype)) => {
                                         body = b;
                                         ct = ctype;
