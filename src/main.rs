@@ -131,6 +131,7 @@ struct Downloaded {
     content_type: String,
     status: reqwest::StatusCode,
     final_url: url::Url,
+    retry_after: Option<Duration>,
 }
 
 // Result of HTTP fetching, including deterministic non-download outcomes
@@ -263,10 +264,146 @@ struct CrawlState {
     queued: AtomicUsize,
     speed_log: StdMutex<VecDeque<(Instant, u64)>>,
     failed_urls: StdMutex<Vec<String>>,
+    retry_candidates: StdMutex<Vec<(String, usize)>>,
+    fs_lock: Mutex<()>,
     record_map: bool,
     map_files: StdMutex<Vec<ScrapeFileEntry>>,
     map_skipped: StdMutex<Vec<ScrapeSkippedEntry>>,
     map_failed: StdMutex<Vec<ScrapeFailedEntry>>,
+}
+
+struct HostThrottle {
+    until: StdMutex<HashMap<String, Instant>>,
+}
+
+impl HostThrottle {
+    fn new() -> Self {
+        Self {
+            until: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    async fn wait_if_needed(&self, host: Option<&str>) {
+        let Some(host) = host else { return };
+        let key = host.to_ascii_lowercase();
+        let target = {
+            let map = self.until.lock().unwrap();
+            map.get(&key).copied()
+        };
+        if let Some(until) = target {
+            let now = Instant::now();
+            if until > now {
+                tokio::time::sleep(until.duration_since(now)).await;
+            }
+        }
+    }
+
+    fn backoff(&self, host: Option<&str>, duration: Duration) {
+        let Some(host) = host else { return };
+        let key = host.to_ascii_lowercase();
+        let next = Instant::now() + duration;
+        let mut map = self.until.lock().unwrap();
+        let entry = map.entry(key).or_insert(next);
+        if next > *entry {
+            *entry = next;
+        }
+    }
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.clamp(1, 30)))
+}
+
+fn retry_backoff(attempt: usize, retry_after: Option<Duration>, seed: &str) -> Duration {
+    let exp_ms = 250u64.saturating_mul(1u64 << attempt.min(5)).min(8_000);
+    let jitter_ms = fnv1a64(format!("{}:{}", seed, attempt).as_bytes()) % 200;
+    let base = Duration::from_millis(exp_ms + jitter_ms);
+    match retry_after {
+        Some(ra) => ra.max(base).min(Duration::from_secs(30)),
+        None => base,
+    }
+}
+
+fn is_www_equivalent(a: &str, b: &str) -> bool {
+    let strip = |h: &str| {
+        let lower = h.to_ascii_lowercase();
+        lower.strip_prefix("www.").unwrap_or(&lower).to_string()
+    };
+    let sa = strip(a);
+    !sa.is_empty() && sa == strip(b)
+}
+
+async fn resolve_canonical_start_url(
+    start_url: &url::Url,
+    client: &reqwest::Client,
+    onion_client: &reqwest::Client,
+) -> url::Url {
+    let Some(orig_host) = start_url.host_str() else {
+        return start_url.clone();
+    };
+    let mut current = start_url.clone();
+    for _ in 0..3 {
+        let http = if is_onion_url(current.as_str()) {
+            onion_client
+        } else {
+            client
+        };
+        let Ok(resp) = http
+            .head(current.as_str())
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
+            .await
+        else {
+            break;
+        };
+        let is_redirect = matches!(
+            resp.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        );
+        if !is_redirect {
+            break;
+        }
+        let Some(loc) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            break;
+        };
+        let Ok(mut next) = current.join(loc) else {
+            break;
+        };
+        next.set_fragment(None);
+        if !matches!(next.scheme(), "http" | "https") {
+            break;
+        }
+        let Some(next_host) = next.host_str() else {
+            break;
+        };
+        if !is_www_equivalent(orig_host, next_host) {
+            break;
+        }
+        current = next;
+    }
+    current
 }
 
 // Statistics counters (atomic for thread-safe updates)
@@ -357,6 +494,9 @@ fn resolve_url(base: &url::Url, href: &str) -> Option<url::Url> {
         return None;
     }
     let mut url = base.join(h).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
     url.set_fragment(None);
     Some(url)
 }
@@ -787,6 +927,7 @@ async fn download_url(
     url: &str,
     dm: &DomainMatch,
     robots: Option<&RobotsCache>,
+    throttle: Option<&HostThrottle>,
 ) -> Result<DownloadOutcome> {
     const MAX_REDIRECTS: usize = 10;
 
@@ -810,6 +951,9 @@ async fn download_url(
                 return Ok(DownloadOutcome::DisallowedByRobots { url: current_url });
             }
         }
+        if let Some(t) = throttle {
+            t.wait_if_needed(current_url.host_str()).await;
+        }
         let client = if is_onion_url(current_url.as_str()) {
             onion_client
         } else {
@@ -817,7 +961,11 @@ async fn download_url(
         };
         let resp = client
             .get(current_url.as_str())
-            .header("Accept", "*/*")
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
             .send()
             .await
             .with_context(|| format!("GET {}", current_url))?;
@@ -857,6 +1005,12 @@ async fn download_url(
                         )))
                     }
                 };
+                if !matches!(next_url.scheme(), "http" | "https") {
+                    return Ok(DownloadOutcome::OutOfScopeRedirect {
+                        status,
+                        target: next_url,
+                    });
+                }
                 next_url.set_fragment(None);
                 if !dm.matches(next_url.host_str()) {
                     return Ok(DownloadOutcome::OutOfScopeRedirect {
@@ -870,6 +1024,7 @@ async fn download_url(
             }
         }
 
+        let retry_after = parse_retry_after(resp.headers());
         let ct = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -885,17 +1040,122 @@ async fn download_url(
             content_type: ct,
             status,
             final_url: current_url,
+            retry_after,
         }));
     }
 }
 
+fn to_os_fs_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if s.len() >= 240 && !s.starts_with(r"\\?\") && path.is_absolute() {
+            let normalized = s.replace('/', "\\");
+            if let Some(unc) = normalized.strip_prefix(r"\\") {
+                return PathBuf::from(format!(r"\\?\UNC\{}", unc));
+            }
+            return PathBuf::from(format!(r"\\?\{}", normalized));
+        }
+    }
+    path.to_path_buf()
+}
+
 // Asynchronously save file data to disk, creating parent directories as needed
 async fn save_file(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(p) = path.parent() {
+    let os_path = to_os_fs_path(path);
+    if let Some(p) = os_path.parent() {
         fs::create_dir_all(p).await?;
     }
-    fs::write(path, data).await?;
+    fs::write(&os_path, data).await?;
     Ok(())
+}
+
+// Save file while safely resolving file-vs-directory collisions and transient OS I/O locks.
+// Returns the actual relative path saved under `base_dir`.
+async fn save_file_resolved(
+    base_dir: &Path,
+    rel_path: &Path,
+    data: &[u8],
+    state: &CrawlState,
+) -> Result<PathBuf> {
+    let mut last_err = None;
+    for attempt in 0..3 {
+        let mut effective_rel = rel_path.to_path_buf();
+        let full = to_os_fs_path(&base_dir.join(&effective_rel));
+        if fs::metadata(&full).await.is_ok_and(|m| m.is_dir()) {
+            effective_rel = effective_rel.join("index.html");
+        }
+
+        let target = to_os_fs_path(&base_dir.join(&effective_rel));
+        let quick = async {
+            if let Some(p) = target.parent() {
+                fs::create_dir_all(p).await?;
+            }
+            fs::write(&target, data).await
+        }
+        .await;
+
+        if quick.is_ok() {
+            return Ok(effective_rel);
+        }
+
+        // Serialized collision recovery for file-vs-directory conflicts
+        let _guard = state.fs_lock.lock().await;
+        let mut cur_rel = PathBuf::new();
+        let components: Vec<_> = effective_rel.components().collect();
+        for comp in components.iter().take(components.len().saturating_sub(1)) {
+            cur_rel.push(comp);
+            let ancestor = to_os_fs_path(&base_dir.join(&cur_rel));
+            if fs::metadata(&ancestor).await.is_ok_and(|m| m.is_file()) {
+                let tmp = to_os_fs_path(
+                    &base_dir.join(format!("{}.__scrippi_promote", cur_rel.to_string_lossy())),
+                );
+                fs::rename(&ancestor, &tmp).await?;
+                fs::create_dir_all(&ancestor).await?;
+                let moved_rel = cur_rel.join("index.html");
+                let moved_dst = to_os_fs_path(&base_dir.join(&moved_rel));
+                fs::rename(&tmp, &moved_dst).await?;
+                if state.record_map {
+                    let old_key = cur_rel.to_string_lossy().replace('\\', "/");
+                    let new_key = moved_rel.to_string_lossy().replace('\\', "/");
+                    let mut map_files = state.map_files.lock().unwrap();
+                    for entry in map_files.iter_mut() {
+                        if entry.path == old_key {
+                            entry.path = new_key.clone();
+                        }
+                    }
+                }
+            }
+        }
+
+        let full_checked = to_os_fs_path(&base_dir.join(&effective_rel));
+        if fs::metadata(&full_checked).await.is_ok_and(|m| m.is_dir()) {
+            effective_rel = effective_rel.join("index.html");
+        }
+        let final_target = to_os_fs_path(&base_dir.join(&effective_rel));
+        let write_res = async {
+            if let Some(p) = final_target.parent() {
+                fs::create_dir_all(p).await?;
+            }
+            fs::write(&final_target, data).await
+        }
+        .await;
+
+        match write_res {
+            Ok(()) => return Ok(effective_rel),
+            Err(e) => {
+                last_err = Some(e);
+                drop(_guard);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(50 * (attempt + 1) as u64)).await;
+                }
+            }
+        }
+    }
+
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("failed to save {}", rel_path.display())))
 }
 
 // Print progress bar showing download statistics (written to stderr)
@@ -1639,11 +1899,117 @@ fn extract_sitemap_urls(xml: &str, base: &url::Url, dm: &DomainMatch) -> Vec<Str
     urls
 }
 
+enum FetchResult {
+    Downloaded(Downloaded),
+    OutOfScopeRedirect {
+        status: reqwest::StatusCode,
+        target: url::Url,
+    },
+    DisallowedByRobots {
+        url: url::Url,
+    },
+    Failed {
+        error: String,
+        retryable: bool,
+    },
+}
+
+async fn fetch_with_retries(
+    client: &reqwest::Client,
+    onion_client: &reqwest::Client,
+    url: &str,
+    dm: &DomainMatch,
+    robots: Option<&RobotsCache>,
+    throttle: &HostThrottle,
+    retries: usize,
+) -> FetchResult {
+    let max_attempts = retries.max(1);
+    let mut last_error: Option<String> = None;
+    let mut last_downloaded: Option<Downloaded> = None;
+
+    for attempt in 0..max_attempts {
+        match download_url(client, onion_client, url, dm, robots, Some(throttle)).await {
+            Ok(DownloadOutcome::Downloaded(d)) => {
+                if is_retryable_status(d.status) && attempt + 1 < max_attempts {
+                    let wait = retry_backoff(attempt, d.retry_after, url);
+                    if matches!(
+                        d.status,
+                        reqwest::StatusCode::TOO_MANY_REQUESTS
+                            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    ) {
+                        throttle.backoff(d.final_url.host_str(), wait);
+                    }
+                    last_downloaded = Some(d);
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                return FetchResult::Downloaded(d);
+            }
+            Ok(DownloadOutcome::OutOfScopeRedirect { status, target }) => {
+                return FetchResult::OutOfScopeRedirect { status, target };
+            }
+            Ok(DownloadOutcome::DisallowedByRobots { url }) => {
+                return FetchResult::DisallowedByRobots { url };
+            }
+            Ok(DownloadOutcome::Fatal(error)) => {
+                return FetchResult::Failed {
+                    error,
+                    retryable: false,
+                };
+            }
+            Err(e) => {
+                last_error = Some(format!("{:#}", e));
+                if attempt + 1 < max_attempts {
+                    let wait = retry_backoff(attempt, None, url);
+                    tokio::time::sleep(wait).await;
+                }
+            }
+        }
+    }
+
+    if let Some(d) = last_downloaded {
+        return FetchResult::Downloaded(d);
+    }
+
+    FetchResult::Failed {
+        error: last_error.unwrap_or_else(|| "max retries".to_string()),
+        retryable: true,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let start_url = normalize_url(&args.url)?;
-    let parsed = url::Url::parse(&start_url)?;
+    let initial_url = normalize_url(&args.url)?;
+    let initial_parsed = url::Url::parse(&initial_url)?;
+
+    let out_dir = args.output.canonicalize().unwrap_or(args.output.clone());
+    // Initialize HTTP client with connection pooling, compression, and timeouts
+    let client = reqwest::Client::builder()
+        .user_agent("scrippiscrappa/0.1.0")
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
+        .build()?;
+
+    // Separate client routing .onion requests through the Tor SOCKS proxy.
+    // Tor circuits are slow, so this client gets a longer timeout.
+    let onion_client = reqwest::Client::builder()
+        .user_agent("scrippiscrappa/0.1.0")
+        .proxy(reqwest::Proxy::all(&args.tor_proxy).context("invalid --tor-proxy")?)
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .gzip(true)
+        .brotli(true)
+        .deflate(true)
+        .build()?;
+
+    let parsed = resolve_canonical_start_url(&initial_parsed, &client, &onion_client).await;
+    let start_url = parsed.to_string();
     let domain = parsed.host_str().context("no host")?.to_string();
     let domain_match = DomainMatch::new(&domain, args.subdomains.as_deref());
 
@@ -1683,30 +2049,8 @@ async fn main() -> Result<()> {
     eprintln!();
 
     let started_at = SystemTime::now();
-    let out_dir = args.output.canonicalize().unwrap_or(args.output.clone());
-    // Initialize HTTP client with connection pooling, compression, and timeouts
-    let client = reqwest::Client::builder()
-        .user_agent("scrippiscrappa/0.1.0")
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .gzip(true)
-        .brotli(true)
-        .deflate(true)
-        .build()?;
-
-    // Separate client routing .onion requests through the Tor SOCKS proxy.
-    // Tor circuits are slow, so this client gets a longer timeout.
-    let onion_client = reqwest::Client::builder()
-        .user_agent("scrippiscrappa/0.1.0")
-        .proxy(reqwest::Proxy::all(&args.tor_proxy).context("invalid --tor-proxy")?)
-        .timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::none())
-        .gzip(true)
-        .brotli(true)
-        .deflate(true)
-        .build()?;
-
     let robots_cache = args.ethical.then(|| Arc::new(RobotsCache::new()));
+    let throttle = Arc::new(HostThrottle::new());
 
     // Initialize shared crawl state (visited URLs, statistics, concurrency control)
     let state = Arc::new(CrawlState {
@@ -1716,6 +2060,8 @@ async fn main() -> Result<()> {
         queued: AtomicUsize::new(0),
         speed_log: StdMutex::new(VecDeque::new()),
         failed_urls: StdMutex::new(Vec::new()),
+        retry_candidates: StdMutex::new(Vec::new()),
+        fs_lock: Mutex::new(()),
         record_map: args.scrapemap,
         map_files: StdMutex::new(Vec::new()),
         map_skipped: StdMutex::new(Vec::new()),
@@ -1767,12 +2113,27 @@ async fn main() -> Result<()> {
                         state.active_tasks.fetch_add(1, Ordering::Relaxed);
 
                         // Clone all required data for the spawned task
-                        let (c, oc, o, dm, robots, s, tx, rtx, md, nl, successful_domains, retries) = (
+                        let (
+                            c,
+                            oc,
+                            o,
+                            dm,
+                            robots,
+                            th,
+                            s,
+                            tx,
+                            rtx,
+                            md,
+                            nl,
+                            successful_domains,
+                            retries,
+                        ) = (
                             client.clone(),
                             onion_client.clone(),
                             out_dir.join(&domain),
                             domain_match.clone(),
                             robots_cache.clone(),
+                            throttle.clone(),
                             state.clone(),
                             tx.clone(),
                             rtx.clone(),
@@ -1784,248 +2145,249 @@ async fn main() -> Result<()> {
 
                         // Spawn async worker to download URL and process results
                         tokio::spawn(async move {
-                            let _permit = permit;  // Release permit when task completes
+                            let _permit = permit; // Release permit when task completes
 
-                            let mut last_error: Option<String> = None;
-                            let mut downloaded = None;
-                            let mut redirect_skip = None;
-                            let mut robots_skip = None;
-
-                            let max_attempts = retries.max(1);
-                            for attempt in 0..max_attempts {
-                                match download_url(&c, &oc, &url, &dm, robots.as_deref()).await {
-                                    Ok(DownloadOutcome::Downloaded(d)) => {
-                                        downloaded = Some(d);
-                                        break;
-                                    }
-                                    Ok(DownloadOutcome::OutOfScopeRedirect { status, target }) => {
-                                        redirect_skip = Some((status, target));
-                                        break;
-                                    }
-                                    Ok(DownloadOutcome::DisallowedByRobots { url: blocked }) => {
-                                        robots_skip = Some(blocked);
-                                        break;
-                                    }
-                                    Ok(DownloadOutcome::Fatal(err)) => {
-                                        last_error = Some(err);
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        last_error = Some(format!("{:#}", e));
-                                        if attempt + 1 < max_attempts {
-                                            tokio::time::sleep(Duration::from_millis(
-                                                100 * (attempt + 1) as u64,
-                                            ))
-                                            .await;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let Some((status, target)) = redirect_skip {
-                                let target_str = target.to_string();
-                                let _ = rtx.send(DownloadResult {
-                                    url: url.clone(),
-                                    success: false,
-                                    error: Some(format!("redirected out of scope → {}", target_str)),
-                                    status: Some(status.as_u16()),
-                                    skipped: true,
-                                    url_type: classify_url("", &url),
-                                });
-                                s.stats.skipped.fetch_add(1, Ordering::Relaxed);
-                                if s.record_map {
-                                    s.map_skipped.lock().unwrap().push(ScrapeSkippedEntry {
-                                        url: url.clone(),
-                                        reason: "out_of_scope_redirect".to_string(),
-                                        status: Some(status.as_u16()),
-                                        target: Some(target_str),
-                                    });
-                                }
-                            } else if let Some(blocked) = robots_skip {
-                                let blocked_str = blocked.to_string();
-                                let _ = rtx.send(DownloadResult {
-                                    url: url.clone(),
-                                    success: false,
-                                    error: Some("disallowed by robots.txt".to_string()),
-                                    status: None,
-                                    skipped: true,
-                                    url_type: classify_url("", &url),
-                                });
-                                s.stats.skipped.fetch_add(1, Ordering::Relaxed);
-                                if s.record_map {
-                                    s.map_skipped.lock().unwrap().push(ScrapeSkippedEntry {
-                                        url: url.clone(),
-                                        reason: "robots_txt".to_string(),
-                                        status: None,
-                                        target: (blocked_str != url).then_some(blocked_str),
-                                    });
-                                }
-                            } else if let Some(d) = downloaded {
-                                let Downloaded {
-                                    body,
-                                    content_type: ct,
-                                    status,
-                                    final_url,
-                                } = d;
-                                let sz = body.len();
-                                let final_url_string = final_url.to_string();
-                                {
-                                    let mut v = s.visited.lock().await;
-                                    v.insert(final_url_string.clone());
-                                }
-                                let same = dm.matches(final_url.host_str());
-                                let fp = url_to_filepath(&final_url);
-                                let ut = classify_url(&ct, final_url.as_str());
-
-                                if let Err(e) = save_file(&o.join(&fp), &body).await {
-                                    let err_str = format!("{}", e);
+                            match fetch_with_retries(
+                                &c,
+                                &oc,
+                                &url,
+                                &dm,
+                                robots.as_deref(),
+                                &th,
+                                retries,
+                            )
+                            .await
+                            {
+                                FetchResult::OutOfScopeRedirect { status, target } => {
+                                    let target_str = target.to_string();
                                     let _ = rtx.send(DownloadResult {
                                         url: url.clone(),
                                         success: false,
-                                        error: Some(err_str.clone()),
+                                        error: Some(format!(
+                                            "redirected out of scope → {}",
+                                            target_str
+                                        )),
                                         status: Some(status.as_u16()),
+                                        skipped: true,
+                                        url_type: classify_url("", &url),
+                                    });
+                                    s.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                                    if s.record_map {
+                                        s.map_skipped.lock().unwrap().push(ScrapeSkippedEntry {
+                                            url: url.clone(),
+                                            reason: "out_of_scope_redirect".to_string(),
+                                            status: Some(status.as_u16()),
+                                            target: Some(target_str),
+                                        });
+                                    }
+                                }
+                                FetchResult::DisallowedByRobots { url: blocked } => {
+                                    let blocked_str = blocked.to_string();
+                                    let _ = rtx.send(DownloadResult {
+                                        url: url.clone(),
+                                        success: false,
+                                        error: Some("disallowed by robots.txt".to_string()),
+                                        status: None,
+                                        skipped: true,
+                                        url_type: classify_url("", &url),
+                                    });
+                                    s.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                                    if s.record_map {
+                                        s.map_skipped.lock().unwrap().push(ScrapeSkippedEntry {
+                                            url: url.clone(),
+                                            reason: "robots_txt".to_string(),
+                                            status: None,
+                                            target: (blocked_str != url).then_some(blocked_str),
+                                        });
+                                    }
+                                }
+                                FetchResult::Downloaded(d) => {
+                                    let Downloaded {
+                                        body,
+                                        content_type: ct,
+                                        status,
+                                        final_url,
+                                        ..
+                                    } = d;
+                                    let sz = body.len();
+                                    let final_url_string = final_url.to_string();
+                                    {
+                                        let mut v = s.visited.lock().await;
+                                        v.insert(final_url_string.clone());
+                                    }
+                                    let same = dm.matches(final_url.host_str());
+                                    let fp = url_to_filepath(&final_url);
+                                    let ut = classify_url(&ct, final_url.as_str());
+
+                                    match save_file_resolved(&o, &fp, &body, &s).await {
+                                        Err(e) => {
+                                            let err_str = format!("{}", e);
+                                            let _ = rtx.send(DownloadResult {
+                                                url: url.clone(),
+                                                success: false,
+                                                error: Some(err_str.clone()),
+                                                status: Some(status.as_u16()),
+                                                skipped: false,
+                                                url_type: ut,
+                                            });
+                                            s.stats.failed.fetch_add(1, Ordering::Relaxed);
+                                            {
+                                                let mut failed = s.failed_urls.lock().unwrap();
+                                                failed.push(url.clone());
+                                            }
+                                            if s.record_map {
+                                                s.map_failed.lock().unwrap().push(
+                                                    ScrapeFailedEntry {
+                                                        url: url.clone(),
+                                                        error: err_str,
+                                                        status: Some(status.as_u16()),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        Ok(saved_rel) => {
+                                            if let Some(host) = final_url.host_str() {
+                                                successful_domains
+                                                    .lock()
+                                                    .await
+                                                    .insert(host.to_string());
+                                            }
+                                            {
+                                                let mut log = s.speed_log.lock().unwrap();
+                                                log.push_back((Instant::now(), sz as u64));
+                                            }
+                                            if s.record_map {
+                                                let rel_path =
+                                                    saved_rel.to_string_lossy().replace('\\', "/");
+                                                s.map_files.lock().unwrap().push(ScrapeFileEntry {
+                                                    url: url.clone(),
+                                                    final_url: final_url_string.clone(),
+                                                    path: rel_path,
+                                                    status: status.as_u16(),
+                                                    content_type: ct.clone(),
+                                                    kind: ut.as_str().to_string(),
+                                                    size: sz as u64,
+                                                    sha256: sha256_hex(&body),
+                                                    depth,
+                                                    redirected: final_url_string != url,
+                                                });
+                                            }
+                                            let _ = rtx.send(DownloadResult {
+                                                url: url.clone(),
+                                                success: true,
+                                                error: None,
+                                                status: Some(status.as_u16()),
+                                                skipped: false,
+                                                url_type: ut,
+                                            });
+                                            s.stats.downloaded.fetch_add(1, Ordering::Relaxed);
+                                            s.stats.bytes.fetch_add(sz as u64, Ordering::Relaxed);
+                                        }
+                                    }
+
+                                    let extractable = same && status.is_success();
+                                    let ct_lower = ct.to_ascii_lowercase();
+                                    if extractable && ct_lower.contains("text/html") {
+                                        if let Ok(h) = std::str::from_utf8(&body) {
+                                            for link in extract_links(h, &final_url, &dm) {
+                                                if !is_sane_url(&link, nl) {
+                                                    continue;
+                                                }
+                                                let mut v = s.visited.lock().await;
+                                                if v.insert(link.clone()) {
+                                                    drop(v);
+                                                    enqueue(link, depth + 1, md, &s, &tx, nl);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if extractable && ct_lower.contains("text/css") {
+                                        if let Ok(css) = std::str::from_utf8(&body) {
+                                            for href in extract_css_urls(css) {
+                                                if let Some(r) = resolve_url(&final_url, &href) {
+                                                    if dm.matches(r.host_str()) {
+                                                        let rs = r.to_string();
+                                                        if !is_sane_url(&rs, nl) {
+                                                            continue;
+                                                        }
+                                                        let mut v = s.visited.lock().await;
+                                                        if v.insert(rs.clone()) {
+                                                            drop(v);
+                                                            enqueue(rs, depth + 1, md, &s, &tx, nl);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if extractable
+                                        && final_url.path().eq_ignore_ascii_case("/robots.txt")
+                                    {
+                                        if let Ok(robots) = std::str::from_utf8(&body) {
+                                            for link in extract_robots_urls(robots, &final_url, &dm)
+                                            {
+                                                if !is_sane_url(&link, nl) {
+                                                    continue;
+                                                }
+                                                let mut v = s.visited.lock().await;
+                                                if v.insert(link.clone()) {
+                                                    drop(v);
+                                                    enqueue(link, depth + 1, md, &s, &tx, nl);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if extractable
+                                        && (ct_lower.contains("xml")
+                                            || final_url
+                                                .path()
+                                                .to_ascii_lowercase()
+                                                .ends_with(".xml"))
+                                    {
+                                        if let Ok(xml) = std::str::from_utf8(&body) {
+                                            for link in extract_sitemap_urls(xml, &final_url, &dm) {
+                                                if !is_sane_url(&link, nl) {
+                                                    continue;
+                                                }
+                                                let mut v = s.visited.lock().await;
+                                                if v.insert(link.clone()) {
+                                                    drop(v);
+                                                    enqueue(link, depth + 1, md, &s, &tx, nl);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                FetchResult::Failed { error, retryable } => {
+                                    let _ = rtx.send(DownloadResult {
+                                        url: url.clone(),
+                                        success: false,
+                                        error: Some(error.clone()),
+                                        status: None,
                                         skipped: false,
-                                        url_type: ut,
+                                        url_type: classify_url("", &url),
                                     });
                                     s.stats.failed.fetch_add(1, Ordering::Relaxed);
                                     {
                                         let mut failed = s.failed_urls.lock().unwrap();
                                         failed.push(url.clone());
                                     }
+                                    if retryable {
+                                        s.retry_candidates
+                                            .lock()
+                                            .unwrap()
+                                            .push((url.clone(), depth));
+                                    }
                                     if s.record_map {
                                         s.map_failed.lock().unwrap().push(ScrapeFailedEntry {
                                             url: url.clone(),
-                                            error: err_str,
-                                            status: Some(status.as_u16()),
+                                            error,
+                                            status: None,
                                         });
                                     }
-                                } else {
-                                    if let Some(host) = final_url.host_str() {
-                                        successful_domains.lock().await.insert(host.to_string());
-                                    }
-                                    {
-                                        let mut log = s.speed_log.lock().unwrap();
-                                        log.push_back((Instant::now(), sz as u64));
-                                    }
-                                    if s.record_map {
-                                        let rel_path = fp.to_string_lossy().replace('\\', "/");
-                                        s.map_files.lock().unwrap().push(ScrapeFileEntry {
-                                            url: url.clone(),
-                                            final_url: final_url_string.clone(),
-                                            path: rel_path,
-                                            status: status.as_u16(),
-                                            content_type: ct.clone(),
-                                            kind: ut.as_str().to_string(),
-                                            size: sz as u64,
-                                            sha256: sha256_hex(&body),
-                                            depth,
-                                            redirected: final_url_string != url,
-                                        });
-                                    }
-                                    let _ = rtx.send(DownloadResult {
-                                        url: url.clone(),
-                                        success: true,
-                                        error: None,
-                                        status: Some(status.as_u16()),
-                                        skipped: false,
-                                        url_type: ut,
-                                    });
-                                    s.stats.downloaded.fetch_add(1, Ordering::Relaxed);
-                                    s.stats.bytes.fetch_add(sz as u64, Ordering::Relaxed);
-                                }
-
-                                let extractable = same && status.is_success();
-                                let ct_lower = ct.to_ascii_lowercase();
-                                if extractable && ct_lower.contains("text/html") {
-                                    if let Ok(h) = std::str::from_utf8(&body) {
-                                        for link in extract_links(h, &final_url, &dm) {
-                                            if !is_sane_url(&link, nl) {
-                                                continue;
-                                            }
-                                            let mut v = s.visited.lock().await;
-                                            if v.insert(link.clone()) {
-                                                drop(v);
-                                                enqueue(link, depth + 1, md, &s, &tx, nl);
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if extractable && ct_lower.contains("text/css") {
-                                    if let Ok(css) = std::str::from_utf8(&body) {
-                                        for href in extract_css_urls(css) {
-                                            if let Some(r) = resolve_url(&final_url, &href) {
-                                                if dm.matches(r.host_str()) {
-                                                    let rs = r.to_string();
-                                                    if !is_sane_url(&rs, nl) {
-                                                        continue;
-                                                    }
-                                                    let mut v = s.visited.lock().await;
-                                                    if v.insert(rs.clone()) {
-                                                        drop(v);
-                                                        enqueue(rs, depth + 1, md, &s, &tx, nl);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if extractable
-                                    && final_url.path().eq_ignore_ascii_case("/robots.txt")
-                                {
-                                    if let Ok(robots) = std::str::from_utf8(&body) {
-                                        for link in extract_robots_urls(robots, &final_url, &dm) {
-                                            if !is_sane_url(&link, nl) {
-                                                continue;
-                                            }
-                                            let mut v = s.visited.lock().await;
-                                            if v.insert(link.clone()) {
-                                                drop(v);
-                                                enqueue(link, depth + 1, md, &s, &tx, nl);
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if extractable
-                                    && (ct_lower.contains("xml")
-                                        || final_url.path().to_ascii_lowercase().ends_with(".xml"))
-                                {
-                                    if let Ok(xml) = std::str::from_utf8(&body) {
-                                        for link in extract_sitemap_urls(xml, &final_url, &dm) {
-                                            if !is_sane_url(&link, nl) {
-                                                continue;
-                                            }
-                                            let mut v = s.visited.lock().await;
-                                            if v.insert(link.clone()) {
-                                                drop(v);
-                                                enqueue(link, depth + 1, md, &s, &tx, nl);
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                let err = last_error.unwrap_or_else(|| "max retries".to_string());
-                                let _ = rtx.send(DownloadResult {
-                                    url: url.clone(),
-                                    success: false,
-                                    error: Some(err.clone()),
-                                    status: None,
-                                    skipped: false,
-                                    url_type: classify_url("", &url),
-                                });
-                                s.stats.failed.fetch_add(1, Ordering::Relaxed);
-                                {
-                                    let mut failed = s.failed_urls.lock().unwrap();
-                                    failed.push(url.clone());
-                                }
-                                if s.record_map {
-                                    s.map_failed.lock().unwrap().push(ScrapeFailedEntry {
-                                        url: url.clone(),
-                                        error: err,
-                                        status: None,
-                                    });
                                 }
                             }
                             s.queued.fetch_sub(1, Ordering::Relaxed);
@@ -2065,6 +2427,106 @@ async fn main() -> Result<()> {
     while let Ok(r) = rrx.try_recv() {
         print_url_with_stats(&r, &state, t0);
     }
+
+    // Low-concurrency second-pass retry wave for transient transport failures
+    let retry_wave: Vec<(String, usize)> = {
+        let mut guard = state.retry_candidates.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+    if !retry_wave.is_empty() && args.retries > 1 {
+        eprintln!(
+            "\n  {}retrying{} {} failed URL(s) at low concurrency...",
+            YELLOW,
+            RESET,
+            retry_wave.len()
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let retry_sem = Arc::new(Semaphore::new(args.connections.clamp(1, 2)));
+        let mut handles = Vec::with_capacity(retry_wave.len());
+        let site_out = out_dir.join(&domain);
+        for (url, depth) in retry_wave {
+            let permit = retry_sem.clone().acquire_owned().await?;
+            let (c, oc, o, dm, robots, th, s, rtx, successful_domains) = (
+                client.clone(),
+                onion_client.clone(),
+                site_out.clone(),
+                domain_match.clone(),
+                robots_cache.clone(),
+                throttle.clone(),
+                state.clone(),
+                rtx.clone(),
+                successful_domains.clone(),
+            );
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                if let FetchResult::Downloaded(d) =
+                    fetch_with_retries(&c, &oc, &url, &dm, robots.as_deref(), &th, 2).await
+                {
+                    let Downloaded {
+                        body,
+                        content_type: ct,
+                        status,
+                        final_url,
+                        ..
+                    } = d;
+                    let sz = body.len();
+                    let final_url_string = final_url.to_string();
+                    let fp = url_to_filepath(&final_url);
+                    let ut = classify_url(&ct, final_url.as_str());
+                    if let Ok(saved_rel) = save_file_resolved(&o, &fp, &body, &s).await {
+                        if let Some(host) = final_url.host_str() {
+                            successful_domains.lock().await.insert(host.to_string());
+                        }
+                        s.stats.failed.fetch_sub(1, Ordering::Relaxed);
+                        s.stats.downloaded.fetch_add(1, Ordering::Relaxed);
+                        s.stats.bytes.fetch_add(sz as u64, Ordering::Relaxed);
+                        {
+                            let mut failed = s.failed_urls.lock().unwrap();
+                            if let Some(pos) = failed.iter().position(|u| u == &url) {
+                                failed.remove(pos);
+                            }
+                        }
+                        if s.record_map {
+                            {
+                                let mut mf = s.map_failed.lock().unwrap();
+                                if let Some(pos) = mf.iter().position(|e| e.url == url) {
+                                    mf.remove(pos);
+                                }
+                            }
+                            let rel_path = saved_rel.to_string_lossy().replace('\\', "/");
+                            s.map_files.lock().unwrap().push(ScrapeFileEntry {
+                                url: url.clone(),
+                                final_url: final_url_string.clone(),
+                                path: rel_path,
+                                status: status.as_u16(),
+                                content_type: ct,
+                                kind: ut.as_str().to_string(),
+                                size: sz as u64,
+                                sha256: sha256_hex(&body),
+                                depth,
+                                redirected: final_url_string != url,
+                            });
+                        }
+                        let _ = rtx.send(DownloadResult {
+                            url,
+                            success: true,
+                            error: None,
+                            status: Some(status.as_u16()),
+                            skipped: false,
+                            url_type: ut,
+                        });
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        while let Ok(r) = rrx.try_recv() {
+            print_url_with_stats(&r, &state, t0);
+        }
+    }
+
     print_progress(&state, t0);
     eprintln!();
 
@@ -2686,9 +3148,16 @@ mod http_css_tests {
     async fn download(base: &str, path: &str) -> DownloadOutcome {
         let (client, onion_client) = test_clients();
         let url = format!("{}{}", base, path);
-        download_url(&client, &onion_client, &url, &local_domain_match(), None)
-            .await
-            .unwrap()
+        download_url(
+            &client,
+            &onion_client,
+            &url,
+            &local_domain_match(),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
     }
 
     #[test]
@@ -2948,6 +3417,7 @@ Disallow: /blocked/
             &format!("{}/secret/page", base),
             &dm,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2962,6 +3432,7 @@ Disallow: /blocked/
             &format!("{}/secret/page", base),
             &dm,
             Some(&cache),
+            None,
         )
         .await
         .unwrap();
@@ -2976,6 +3447,7 @@ Disallow: /blocked/
             &format!("{}/go-secret", base),
             &dm,
             Some(&cache),
+            None,
         )
         .await
         .unwrap();
@@ -2990,6 +3462,7 @@ Disallow: /blocked/
             &format!("{}/public", base),
             &dm,
             Some(&cache),
+            None,
         )
         .await
         .unwrap();
@@ -3054,5 +3527,237 @@ Disallow: /blocked/
         assert_ne!(integrity_a.manifest_hash, integrity_tampered.manifest_hash);
         assert_ne!(integrity_a.tree_hash, integrity_tampered.tree_hash);
         assert_ne!(tree_a.sha256, tree_tampered.sha256);
+    }
+
+    #[test]
+    fn retry_helpers_www_equivalence_and_scheme_filtering() {
+        assert!(is_retryable_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable_status(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(is_retryable_status(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(is_retryable_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(is_retryable_status(reqwest::StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_retryable_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(!is_retryable_status(reqwest::StatusCode::FORBIDDEN));
+        assert!(!is_retryable_status(reqwest::StatusCode::OK));
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(2)));
+        headers.insert(reqwest::header::RETRY_AFTER, "9999".parse().unwrap());
+        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(30)));
+
+        assert!(is_www_equivalent("rust-lang.org", "www.rust-lang.org"));
+        assert!(is_www_equivalent("WWW.DEBIAN.ORG", "debian.org"));
+        assert!(!is_www_equivalent("docs.rust-lang.org", "rust-lang.org"));
+
+        let base = url::Url::parse("https://example.com/").unwrap();
+        assert!(resolve_url(&base, "ftp://example.com/file").is_none());
+        assert!(resolve_url(&base, "blob:https://example.com/123").is_none());
+        assert!(resolve_url(&base, "ws://example.com/sock").is_none());
+        assert!(resolve_url(&base, "https://example.com/ok").is_some());
+    }
+
+    #[tokio::test]
+    async fn fetch_with_retries_recovers_from_transient_429_and_503_and_keeps_persistent_404() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let flaky_hits = Arc::new(AtomicUsize::new(0));
+        let flaky_hits_srv = flaky_hits.clone();
+        let not_found_hits = Arc::new(AtomicUsize::new(0));
+        let not_found_hits_srv = not_found_hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let flaky_hits_srv = flaky_hits_srv.clone();
+                let not_found_hits_srv = not_found_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, reason, body) = match path {
+                        "/flaky" => {
+                            let n = flaky_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                (503, "Service Unavailable", "busy")
+                            } else if n == 1 {
+                                (429, "Too Many Requests", "slow down")
+                            } else {
+                                (200, "OK", "recovered")
+                            }
+                        }
+                        "/missing" => {
+                            not_found_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            (404, "Not Found", "gone")
+                        }
+                        _ => (200, "OK", "ok"),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {} {}\r\ncontent-length: {}\r\nconnection: close\r\ncontent-type: text/plain\r\n\r\n{}",
+                        status,
+                        reason,
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let dm = DomainMatch::Exact("127.0.0.1".to_string());
+        let throttle = HostThrottle::new();
+        let base = format!("http://{}", addr);
+
+        match fetch_with_retries(
+            &client,
+            &client,
+            &format!("{}/flaky", base),
+            &dm,
+            None,
+            &throttle,
+            4,
+        )
+        .await
+        {
+            FetchResult::Downloaded(d) => {
+                assert_eq!(d.status, reqwest::StatusCode::OK);
+                assert_eq!(d.body, b"recovered");
+            }
+            _ => panic!("expected flaky URL to recover on retry"),
+        }
+        assert_eq!(flaky_hits.load(Ordering::SeqCst), 3);
+
+        // 404 must NOT waste retries
+        match fetch_with_retries(
+            &client,
+            &client,
+            &format!("{}/missing", base),
+            &dm,
+            None,
+            &throttle,
+            4,
+        )
+        .await
+        {
+            FetchResult::Downloaded(d) => assert_eq!(d.status, reqwest::StatusCode::NOT_FOUND),
+            _ => panic!("expected 404 download outcome"),
+        }
+        assert_eq!(not_found_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn save_file_resolved_handles_file_and_directory_collisions_both_orders() {
+        let tmp_base = std::env::temp_dir().join(format!(
+            "scrippiscrappa_collision_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        std::fs::create_dir_all(&tmp_base).unwrap();
+
+        let state = CrawlState {
+            visited: Mutex::new(HashSet::new()),
+            stats: Stats::new(),
+            active_tasks: AtomicUsize::new(0),
+            queued: AtomicUsize::new(0),
+            speed_log: StdMutex::new(VecDeque::new()),
+            failed_urls: StdMutex::new(Vec::new()),
+            retry_candidates: StdMutex::new(Vec::new()),
+            fs_lock: Mutex::new(()),
+            record_map: true,
+            map_files: StdMutex::new(Vec::new()),
+            map_skipped: StdMutex::new(Vec::new()),
+            map_failed: StdMutex::new(Vec::new()),
+        };
+
+        // Order 1: file first (example.com/v1.0), then child under it (example.com/v1.0/docs/index.html)
+        let saved_first =
+            save_file_resolved(&tmp_base, Path::new("example.com/v1.0"), b"root-v1", &state)
+                .await
+                .unwrap();
+        state.map_files.lock().unwrap().push(ScrapeFileEntry {
+            url: "https://example.com/v1.0".to_string(),
+            final_url: "https://example.com/v1.0".to_string(),
+            path: saved_first.to_string_lossy().replace('\\', "/"),
+            status: 200,
+            content_type: "text/html".to_string(),
+            kind: "html".to_string(),
+            size: 7,
+            sha256: sha256_hex(b"root-v1"),
+            depth: 0,
+            redirected: false,
+        });
+
+        let saved_child = save_file_resolved(
+            &tmp_base,
+            Path::new("example.com/v1.0/docs/index.html"),
+            b"child-doc",
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            saved_child.to_string_lossy().replace('\\', "/"),
+            "example.com/v1.0/docs/index.html"
+        );
+        assert_eq!(
+            std::fs::read(tmp_base.join("example.com/v1.0/index.html")).unwrap(),
+            b"root-v1"
+        );
+        assert_eq!(
+            std::fs::read(tmp_base.join("example.com/v1.0/docs/index.html")).unwrap(),
+            b"child-doc"
+        );
+        // Existing scrapemap entry was promoted to v1.0/index.html
+        assert_eq!(
+            state.map_files.lock().unwrap()[0].path,
+            "example.com/v1.0/index.html"
+        );
+
+        // Order 2: directory already exists (example.com/v2.0/sub/index.html), then file (example.com/v2.0)
+        save_file_resolved(
+            &tmp_base,
+            Path::new("example.com/v2.0/sub/index.html"),
+            b"sub",
+            &state,
+        )
+        .await
+        .unwrap();
+        let saved_v2 =
+            save_file_resolved(&tmp_base, Path::new("example.com/v2.0"), b"root-v2", &state)
+                .await
+                .unwrap();
+        assert_eq!(
+            saved_v2.to_string_lossy().replace('\\', "/"),
+            "example.com/v2.0/index.html"
+        );
+        assert_eq!(
+            std::fs::read(tmp_base.join("example.com/v2.0/index.html")).unwrap(),
+            b"root-v2"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_base);
     }
 }
