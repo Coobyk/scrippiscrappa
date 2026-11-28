@@ -30,6 +30,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+        shell: bash
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+        shell: bash
+
+      - name: Run tests
+        run: cargo test --locked
+        shell: bash
 
       - name: Build release
         run: cargo build --release --locked

@@ -1,16 +1,16 @@
-use std::collections::HashSet;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use scraper::{Html, Selector};
+use serde::{Deserialize, Serialize};
 use tokio::fs;
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, Mutex, OnceCell, Semaphore};
 
 // ANSI escape codes for colored terminal output
 const BOLD: &str = "\x1b[1m";
@@ -46,6 +46,17 @@ impl UrlType {
             UrlType::Image => ORANGE,
             UrlType::Audio => BLUE,
             UrlType::Other => CYAN,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            UrlType::Html => "html",
+            UrlType::Css => "css",
+            UrlType::Script => "script",
+            UrlType::Image => "image",
+            UrlType::Audio => "audio",
+            UrlType::Other => "other",
         }
     }
 }
@@ -114,15 +125,34 @@ fn classify_url(content_type: &str, url: &str) -> UrlType {
     UrlType::Other
 }
 
+// Body and metadata for a successfully fetched HTTP response
+struct Downloaded {
+    body: Vec<u8>,
+    content_type: String,
+    status: reqwest::StatusCode,
+    final_url: url::Url,
+}
+
+// Result of HTTP fetching, including deterministic non-download outcomes
+enum DownloadOutcome {
+    Downloaded(Downloaded),
+    OutOfScopeRedirect {
+        status: reqwest::StatusCode,
+        target: url::Url,
+    },
+    DisallowedByRobots {
+        url: url::Url,
+    },
+    Fatal(String),
+}
+
 // Result of a URL download attempt (used for statistics display)
-#[allow(dead_code)]
 struct DownloadResult {
     url: String,
-    size: usize,
-    speed: f64,
-    elapsed: f64,
     success: bool,
     error: Option<String>,
+    status: Option<u16>,
+    skipped: bool,
     url_type: UrlType,
 }
 
@@ -152,8 +182,9 @@ struct Args {
         short = 's',
         long = "subdomains",
         num_args = 0..=1,
-        default_value = None,
-        help = "Also follow subdomains: bare -s for all, or a comma-separated list e.g. \"www,blog,docs\""
+        default_missing_value = "*",
+        require_equals = true,
+        help = "Also follow subdomains: bare -s for all, or -s=www,blog,docs / --subdomains=www,blog,docs for a comma-separated list"
     )]
     subdomains: Option<String>,
     #[arg(
@@ -162,6 +193,22 @@ struct Args {
         help = "SOCKS5 proxy for .onion URLs (Tor daemon: 9050, Tor Browser: 9150)"
     )]
     tor_proxy: String,
+    #[arg(
+        long = "common",
+        help = "Also fetch common site root files (robots.txt, sitemap.xml, llms.txt, 404.html, etc.)"
+    )]
+    common: bool,
+    #[arg(
+        long = "ethical",
+        help = "Follow robots.txt rules (disabled by default)"
+    )]
+    ethical: bool,
+    #[arg(
+        long = "scrapemap",
+        visible_alias = "map",
+        help = "Write machine-readable scrapemap.json with SHA-256 hashes and directory tree"
+    )]
+    scrapemap: bool,
 }
 
 // Host matching policy determining which URLs are followed and downloaded
@@ -177,15 +224,16 @@ enum DomainMatch {
 
 impl DomainMatch {
     fn new(domain: &str, arg: Option<&str>) -> Self {
+        let domain = domain.to_ascii_lowercase();
         match arg.map(str::trim).filter(|s| !s.is_empty()) {
-            None => DomainMatch::Exact(domain.to_string()),
-            Some("*") | Some("-") => DomainMatch::AnySub(domain.to_string()),
+            None => DomainMatch::Exact(domain),
+            Some("*") | Some("-") => DomainMatch::AnySub(domain),
             Some(list) => DomainMatch::List(
-                domain.to_string(),
+                domain,
                 list.split(',')
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_lowercase)
+                    .map(|s| s.to_ascii_lowercase())
                     .collect(),
             ),
         }
@@ -193,11 +241,12 @@ impl DomainMatch {
 
     fn matches(&self, host: Option<&str>) -> bool {
         let Some(h) = host else { return false };
+        let h = h.to_ascii_lowercase();
         match self {
-            DomainMatch::Exact(d) => h == d,
-            DomainMatch::AnySub(d) => h == d || h.ends_with(&format!(".{}", d)),
+            DomainMatch::Exact(d) => h == d.as_str(),
+            DomainMatch::AnySub(d) => h == d.as_str() || h.ends_with(&format!(".{}", d)),
             DomainMatch::List(d, subs) => {
-                h == d
+                h == d.as_str()
                     || subs.iter().any(|s| {
                         h == format!("{}.{}", s, d) || h.ends_with(&format!(".{}.{}", s, d))
                     })
@@ -214,6 +263,10 @@ struct CrawlState {
     queued: AtomicUsize,
     speed_log: StdMutex<VecDeque<(Instant, u64)>>,
     failed_urls: StdMutex<Vec<String>>,
+    record_map: bool,
+    map_files: StdMutex<Vec<ScrapeFileEntry>>,
+    map_skipped: StdMutex<Vec<ScrapeSkippedEntry>>,
+    map_failed: StdMutex<Vec<ScrapeFailedEntry>>,
 }
 
 // Statistics counters (atomic for thread-safe updates)
@@ -276,7 +329,9 @@ fn normalize_url(input: &str) -> Result<String> {
         };
         format!("{}://{}", scheme, input)
     };
-    Ok(url::Url::parse(&s).context("Invalid URL")?.to_string())
+    let mut url = url::Url::parse(&s).context("Invalid URL")?;
+    url.set_fragment(None);
+    Ok(url.to_string())
 }
 
 // Check whether a URL points to a Tor hidden service
@@ -301,25 +356,230 @@ fn resolve_url(base: &url::Url, href: &str) -> Option<url::Url> {
     {
         return None;
     }
-    base.join(h).ok()
+    let mut url = base.join(h).ok()?;
+    url.set_fragment(None);
+    Some(url)
+}
+
+const MAX_PATH_COMPONENT_BYTES: usize = 100;
+const MAX_QUERY_COMPONENT_BYTES: usize = 64;
+const HASH_HEX_LEN: usize = 12;
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn short_hash(bytes: &[u8]) -> String {
+    format!("{:016x}", fnv1a64(bytes))[..HASH_HEX_LEN].to_string()
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                decoded.push((high << 4) | low);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn sanitize_filesystem_chars(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn split_file_extension(name: &str) -> (&str, &str) {
+    if let Some(pos) = name.rfind('.') {
+        if pos > 0 && pos + 1 < name.len() {
+            return (&name[..pos], &name[pos..]);
+        }
+    }
+    (name, "")
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn cap_with_hash(text: &str, max_bytes: usize, hash_material: &[u8]) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let suffix = format!("_{}", short_hash(hash_material));
+    let keep = max_bytes.saturating_sub(suffix.len());
+    let mut capped = truncate_utf8(text, keep).to_string();
+    capped.push_str(&suffix);
+    capped
+}
+
+fn cap_path_component(component: &str, hash_material: &str, preserve_extension: bool) -> String {
+    if component.len() <= MAX_PATH_COMPONENT_BYTES {
+        return component.to_string();
+    }
+    let suffix = format!("_{}", short_hash(hash_material.as_bytes()));
+    let (stem, extension) = if preserve_extension {
+        split_file_extension(component)
+    } else {
+        (component, "")
+    };
+    if !extension.is_empty() && extension.len() + suffix.len() < MAX_PATH_COMPONENT_BYTES {
+        let keep = MAX_PATH_COMPONENT_BYTES - extension.len() - suffix.len();
+        let mut capped = truncate_utf8(stem, keep).to_string();
+        capped.push_str(&suffix);
+        capped.push_str(extension);
+        capped
+    } else {
+        let keep = MAX_PATH_COMPONENT_BYTES - suffix.len();
+        let mut capped = truncate_utf8(component, keep).to_string();
+        capped.push_str(&suffix);
+        capped
+    }
+}
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_path_component(decoded: &str, preserve_extension: bool) -> String {
+    let sanitized = sanitize_filesystem_chars(decoded);
+    let mut component = match sanitized.as_str() {
+        "." => "_".to_string(),
+        ".." => "__".to_string(),
+        _ => sanitized,
+    };
+    component = component.trim_end_matches([' ', '.']).to_string();
+    if component.is_empty() {
+        component.push('_');
+    }
+    if is_windows_reserved_name(&component) {
+        component.insert(0, '_');
+    }
+    cap_path_component(&component, decoded, preserve_extension)
+}
+
+fn sanitized_query(raw_query: &str) -> String {
+    let decoded = percent_decode_lossy(raw_query);
+    let sanitized = sanitize_filesystem_chars(&decoded);
+    cap_with_hash(&sanitized, MAX_QUERY_COMPONENT_BYTES, raw_query.as_bytes())
+}
+
+fn has_file_extension(segment: &str) -> bool {
+    !split_file_extension(segment).1.is_empty()
+}
+
+fn filename_with_query(filename: &str, raw_query: Option<&str>) -> String {
+    let Some(raw_query) = raw_query.filter(|q| !q.is_empty()) else {
+        return filename.to_string();
+    };
+    let query = sanitized_query(raw_query);
+    let (stem, extension) = split_file_extension(filename);
+    format!("{}_{}{}", stem, query, extension)
 }
 
 // Convert URL to filesystem path for saving
-// Example: https://example.com/path/page -> example.com/path/page.html
+// Example: https://example.com/path/page -> example.com/path/page/index.html
 fn url_to_filepath(url: &url::Url) -> PathBuf {
-    let host = url.host_str().unwrap_or("unknown");
-    let mut parts: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return PathBuf::from(host).join("index.html");
+    let decoded_host = percent_decode_lossy(url.host_str().unwrap_or("unknown"));
+    let mut path = PathBuf::from(sanitize_path_component(&decoded_host, false));
+    let segments: Vec<String> = url
+        .path_segments()
+        .map(|segments| {
+            segments
+                .filter(|s| !s.is_empty())
+                .map(percent_decode_lossy)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if segments.is_empty() {
+        let filename = filename_with_query("index.html", url.query());
+        path.push(sanitize_path_component(&filename, true));
+        return path;
     }
-    if !parts.last().copied().unwrap_or("").contains('.') {
-        parts.push("index.html");
+
+    let final_segment_is_file = !url.path().ends_with('/')
+        && segments
+            .last()
+            .is_some_and(|segment| has_file_extension(segment));
+    let directory_len = if final_segment_is_file {
+        segments.len() - 1
+    } else {
+        segments.len()
+    };
+
+    for segment in &segments[..directory_len] {
+        path.push(sanitize_path_component(segment, false));
     }
-    let mut p = PathBuf::from(host);
-    for part in parts {
-        p.push(part);
-    }
-    p
+
+    let filename = if final_segment_is_file {
+        filename_with_query(segments.last().map_or("", String::as_str), url.query())
+    } else {
+        filename_with_query("index.html", url.query())
+    };
+    path.push(sanitize_path_component(&filename, true));
+    path
 }
 
 // Extract all valid URLs from HTML document that belong to the same domain
@@ -346,7 +606,7 @@ fn extract_links(html: &str, base: &url::Url, dm: &DomainMatch) -> Vec<String> {
         ("object", "data"),
         ("iframe", "src"),
         ("frame", "src"),
-        ("meta[http-equiv='refresh']", "content"),
+        ("meta[http-equiv][content]", "content"),
     ];
     for (tag, attr) in sels {
         let sel_str = if tag.contains('[') {
@@ -359,6 +619,15 @@ fn extract_links(html: &str, base: &url::Url, dm: &DomainMatch) -> Vec<String> {
             Err(_) => continue,
         };
         for el in doc.select(&sel) {
+            let is_meta_refresh = *tag == "meta[http-equiv][content]";
+            if is_meta_refresh
+                && !el
+                    .value()
+                    .attr("http-equiv")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("refresh"))
+            {
+                continue;
+            }
             if let Some(val) = el.value().attr(attr) {
                 let matches = if *attr == "srcset" {
                     val.split(',')
@@ -367,11 +636,29 @@ fn extract_links(html: &str, base: &url::Url, dm: &DomainMatch) -> Vec<String> {
                         .filter(|r| dm.matches(r.host_str()))
                         .map(|r| r.to_string())
                         .collect::<Vec<_>>()
-                } else if *attr == "content" && *tag == "meta[http-equiv='refresh']" {
+                } else if *attr == "content" && is_meta_refresh {
                     val.split(';')
-                        .find(|s| s.trim().starts_with("url="))
-                        .and_then(|u| {
-                            let href = u.trim().strip_prefix("url=").unwrap_or("");
+                        .find_map(|part| {
+                            let part = part.trim();
+                            if part.len() < 4 || !part.as_bytes()[..4].eq_ignore_ascii_case(b"url=")
+                            {
+                                return None;
+                            }
+                            let href = part[4..].trim();
+                            let href = if href.len() >= 2 {
+                                let bytes = href.as_bytes();
+                                let first = bytes[0];
+                                let last = bytes[href.len() - 1];
+                                if (first == b'\'' && last == b'\'')
+                                    || (first == b'"' && last == b'"')
+                                {
+                                    &href[1..href.len() - 1]
+                                } else {
+                                    href
+                                }
+                            } else {
+                                href
+                            };
                             resolve_url(base, href).filter(|r| dm.matches(r.host_str()))
                         })
                         .map(|r| r.to_string())
@@ -392,50 +679,214 @@ fn extract_links(html: &str, base: &url::Url, dm: &DomainMatch) -> Vec<String> {
 }
 
 // Extract URLs from CSS @import and url() declarations
+// Handles case-insensitive url(...) and @import forms, with quoted or unquoted values
 fn extract_css_urls(css: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut rem = css;
-    while let Some(s) = rem.find("url(") {
-        rem = &rem[s + 4..];
-        let e = rem.find(')').unwrap_or(rem.len());
-        let inner = rem[..e].trim().trim_matches('\'').trim_matches('"').trim();
-        if !inner.is_empty() {
-            urls.push(inner.to_string());
+    let lower = css.to_ascii_lowercase();
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+
+    // Extract every url(...) function case-insensitively. This also covers
+    // @import url(...) because the url(...) part is a normal CSS function.
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find("url(") {
+        let start = search + rel;
+        let bytes = css.as_bytes();
+        let mut i = start + 4;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        rem = &rem[e..];
+
+        let content_start;
+        let content_end;
+        let scan_end;
+        if i < bytes.len() && (bytes[i] == b'\'' || bytes[i] == b'"') {
+            let quote = bytes[i];
+            i += 1;
+            content_start = i;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == quote {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            content_end = i;
+            while i < bytes.len() && bytes[i] != b')' {
+                i += 1;
+            }
+            scan_end = i;
+        } else {
+            content_start = i;
+            while i < bytes.len() && bytes[i] != b')' {
+                i += 1;
+            }
+            content_end = i;
+            scan_end = i;
+        }
+
+        if content_start <= content_end && content_end <= css.len() {
+            let inner = css[content_start..content_end].trim();
+            if !inner.is_empty() {
+                candidates.push((start, inner.to_string()));
+            }
+        }
+        search = (scan_end.max(start + 4) + 1).min(css.len());
+    }
+
+    // Extract string-form @import rules. url()-form imports are already found
+    // above and are deduplicated below.
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find("@import") {
+        let start = search + rel;
+        let bytes = css.as_bytes();
+        let mut i = start + "@import".len();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && (bytes[i] == b'\'' || bytes[i] == b'"') {
+            let quote = bytes[i];
+            i += 1;
+            let content_start = i;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == quote {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if content_start <= i && i <= css.len() {
+                let inner = css[content_start..i].trim();
+                if !inner.is_empty() {
+                    candidates.push((start, inner.to_string()));
+                }
+            }
+        }
+        search = start + "@import".len();
+    }
+
+    candidates.sort_by_key(|(pos, _)| *pos);
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for (_, url) in candidates {
+        if seen.insert(url.clone()) {
+            urls.push(url);
+        }
     }
     urls
 }
 
-// Download a URL and return the response body and content-type header
-// .onion URLs are fetched through the Tor proxy client, everything else directly
+// Download a URL and return the response body, content-type, status, and final URL
+// Redirects are followed manually so every hop can be checked against the crawl scope.
+// .onion URLs are fetched through the Tor proxy client, everything else directly.
 async fn download_url(
     client: &reqwest::Client,
     onion_client: &reqwest::Client,
     url: &str,
-) -> Result<(Vec<u8>, String)> {
-    let client = if is_onion_url(url) {
-        onion_client
-    } else {
-        client
+    dm: &DomainMatch,
+    robots: Option<&RobotsCache>,
+) -> Result<DownloadOutcome> {
+    const MAX_REDIRECTS: usize = 10;
+
+    let mut current_url = match url::Url::parse(url) {
+        Ok(u) => u,
+        Err(e) => {
+            return Ok(DownloadOutcome::Fatal(format!(
+                "invalid URL {}: {}",
+                url, e
+            )))
+        }
     };
-    let resp = client
-        .get(url)
-        .header("Accept", "*/*")
-        .send()
-        .await
-        .with_context(|| format!("GET {}", url))?;
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let body = resp
-        .bytes()
-        .await
-        .with_context(|| format!("body of {}", url))?;
-    Ok((body.to_vec(), ct))
+    let mut redirect_count = 0;
+
+    loop {
+        if let Some(robots_cache) = robots {
+            if !robots_cache
+                .is_allowed(&current_url, client, onion_client)
+                .await
+            {
+                return Ok(DownloadOutcome::DisallowedByRobots { url: current_url });
+            }
+        }
+        let client = if is_onion_url(current_url.as_str()) {
+            onion_client
+        } else {
+            client
+        };
+        let resp = client
+            .get(current_url.as_str())
+            .header("Accept", "*/*")
+            .send()
+            .await
+            .with_context(|| format!("GET {}", current_url))?;
+        let status = resp.status();
+        let is_redirect = matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        );
+
+        if is_redirect {
+            if let Some(location) = resp.headers().get(reqwest::header::LOCATION) {
+                if redirect_count >= MAX_REDIRECTS {
+                    return Ok(DownloadOutcome::Fatal(format!(
+                        "too many redirects (> {}) while fetching {}",
+                        MAX_REDIRECTS, url
+                    )));
+                }
+                let location = match location.to_str() {
+                    Ok(l) => l,
+                    Err(e) => {
+                        return Ok(DownloadOutcome::Fatal(format!(
+                            "invalid redirect location from {}: {}",
+                            current_url, e
+                        )))
+                    }
+                };
+                let mut next_url = match current_url.join(location) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return Ok(DownloadOutcome::Fatal(format!(
+                            "invalid redirect target {:?} from {}: {}",
+                            location, current_url, e
+                        )))
+                    }
+                };
+                next_url.set_fragment(None);
+                if !dm.matches(next_url.host_str()) {
+                    return Ok(DownloadOutcome::OutOfScopeRedirect {
+                        status,
+                        target: next_url,
+                    });
+                }
+                redirect_count += 1;
+                current_url = next_url;
+                continue;
+            }
+        }
+
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = resp
+            .bytes()
+            .await
+            .with_context(|| format!("body of {}", current_url))?;
+        return Ok(DownloadOutcome::Downloaded(Downloaded {
+            body: body.to_vec(),
+            content_type: ct,
+            status,
+            final_url: current_url,
+        }));
+    }
 }
 
 // Asynchronously save file data to disk, creating parent directories as needed
@@ -503,12 +954,46 @@ fn print_progress(state: &CrawlState, start: Instant) {
     eprint!("{:.0}s", e);
 }
 
+// Format a prominently colored HTTP status badge for non-2xx responses
+fn status_badge(status: Option<u16>) -> Option<String> {
+    let code = status?;
+    if (200..300).contains(&code) {
+        return None;
+    }
+    let color = if (400..500).contains(&code) {
+        ORANGE
+    } else if (500..600).contains(&code) {
+        RED
+    } else {
+        YELLOW
+    };
+    Some(format!("{}{}[{}]{}", color, BOLD, code, RESET))
+}
+
 // Print a completed URL with its result status and update progress bar
 fn print_url_with_stats(r: &DownloadResult, state: &CrawlState, start: Instant) {
     let c = r.url_type.color();
+    let badge = status_badge(r.status)
+        .map(|b| format!("{} ", b))
+        .unwrap_or_default();
     print!("\x1b[A\r\x1b[K");
     if r.success {
-        println!("  {}↓{} {}{}{}", GREEN, RESET, c, r.url, RESET);
+        let arrow_color = match r.status {
+            Some(code) if (400..500).contains(&code) => ORANGE,
+            Some(code) if (500..600).contains(&code) => RED,
+            Some(code) if !(200..300).contains(&code) => YELLOW,
+            _ => GREEN,
+        };
+        println!(
+            "  {}↓{} {}{}{}{}",
+            arrow_color, RESET, badge, c, r.url, RESET
+        );
+    } else if r.skipped {
+        let err = r.error.as_deref().unwrap_or("skipped");
+        eprintln!(
+            "  {}↷{} {}{}{}{}  {}{}{}",
+            YELLOW, RESET, badge, c, r.url, RESET, YELLOW, err, RESET
+        );
     } else {
         let err = r.error.as_deref().unwrap_or("unknown");
         eprintln!(
@@ -558,38 +1043,20 @@ fn enqueue(
 ) {
     if !is_sane_url(&url, no_limits) {
         state.stats.skipped.fetch_add(1, Ordering::Relaxed);
+        if state.record_map {
+            state.map_skipped.lock().unwrap().push(ScrapeSkippedEntry {
+                url,
+                reason: "insane_url".to_string(),
+                status: None,
+                target: None,
+            });
+        }
         return;
     }
     if max == 0 || depth <= max {
         state.queued.fetch_add(1, Ordering::Relaxed);
         let _ = tx.send((url, depth));
     }
-}
-
-// Check if path represents a domain directory (has dots in name, not hidden)
-#[allow(dead_code)]
-fn is_domain_dir(path: &Path) -> bool {
-    path.is_dir()
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.contains('.') && !n.starts_with('.'))
-            .unwrap_or(false)
-}
-
-// Collect all domain directories from output directory for archiving
-#[allow(dead_code)]
-fn collect_domain_dirs(dir: &Path) -> Vec<PathBuf> {
-    let mut result = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if is_domain_dir(&entry.path()) {
-                result.push(entry.path());
-            }
-        }
-    }
-    result.sort();
-    result
 }
 
 // Create a ZIP archive from domain directories
@@ -614,7 +1081,7 @@ fn create_zip(dirs: &[PathBuf], base: &Path, out: &Path) -> Result<()> {
                     buf.clear();
                     let mut f = std::fs::File::open(&path)?;
                     std::io::Read::read_to_end(&mut f, &mut buf)?;
-                    zip.start_file(rel.to_string_lossy(), opts)?;
+                    zip.start_file(rel.to_string_lossy().replace('\\', "/"), opts)?;
                     zip.write_all(&buf)?;
                 }
             }
@@ -622,6 +1089,554 @@ fn create_zip(dirs: &[PathBuf], base: &Path, out: &Path) -> Result<()> {
     }
     zip.finish()?;
     Ok(())
+}
+
+const COMMON_PATHS: &[&str] = &[
+    "/robots.txt",
+    "/sitemap.xml",
+    "/sitemap_index.xml",
+    "/llms.txt",
+    "/llms-full.txt",
+    "/404.html",
+    "/favicon.ico",
+    "/humans.txt",
+    "/security.txt",
+    "/.well-known/security.txt",
+    "/ads.txt",
+    "/manifest.json",
+    "/site.webmanifest",
+    "/rss.xml",
+    "/feed.xml",
+    "/atom.xml",
+];
+
+#[derive(Clone, Debug)]
+struct RobotsRule {
+    allow: bool,
+    pattern: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RobotsRules {
+    rules: Vec<RobotsRule>,
+}
+
+fn robots_pattern_matches(pattern: &str, path: &str) -> bool {
+    let (pat, anchored) = match pattern.strip_suffix('$') {
+        Some(stripped) => (stripped.as_bytes(), true),
+        None => (pattern.as_bytes(), false),
+    };
+    let text = path.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while pi < pat.len() || (anchored && ti < text.len()) {
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if pi < pat.len() && ti < text.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            if star_ti < text.len() {
+                star_ti += 1;
+                ti = star_ti;
+                pi = sp + 1;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    !anchored || ti == text.len()
+}
+
+impl RobotsRules {
+    fn allow_all() -> Self {
+        Self { rules: Vec::new() }
+    }
+
+    fn parse(text: &str, user_agent: &str) -> Self {
+        let ua = user_agent.to_ascii_lowercase();
+        let mut specific_rules = Vec::new();
+        let mut wildcard_rules = Vec::new();
+        let mut has_specific_group = false;
+
+        let mut in_rules = false;
+        let mut group_matches_specific = false;
+        let mut group_matches_wildcard = false;
+
+        for raw_line in text.lines() {
+            let line = raw_line
+                .trim_start_matches('\u{feff}')
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((field, value)) = line.split_once(':') else {
+                continue;
+            };
+            let field = field.trim();
+            let value = value.trim();
+
+            if field.eq_ignore_ascii_case("user-agent") {
+                if in_rules {
+                    group_matches_specific = false;
+                    group_matches_wildcard = false;
+                    in_rules = false;
+                }
+                let agent = value.to_ascii_lowercase();
+                if agent == "*" {
+                    group_matches_wildcard = true;
+                } else if !agent.is_empty() && (ua == agent || ua.starts_with(&agent)) {
+                    group_matches_specific = true;
+                    has_specific_group = true;
+                }
+            } else if field.eq_ignore_ascii_case("allow") || field.eq_ignore_ascii_case("disallow")
+            {
+                in_rules = true;
+                let allow = field.eq_ignore_ascii_case("allow");
+                if value.is_empty() {
+                    continue;
+                }
+                let rule = RobotsRule {
+                    allow,
+                    pattern: value.to_string(),
+                };
+                if group_matches_specific {
+                    specific_rules.push(rule.clone());
+                }
+                if group_matches_wildcard {
+                    wildcard_rules.push(rule);
+                }
+            }
+        }
+
+        Self {
+            rules: if has_specific_group {
+                specific_rules
+            } else {
+                wildcard_rules
+            },
+        }
+    }
+
+    fn is_allowed(&self, url: &url::Url) -> bool {
+        if url.path().eq_ignore_ascii_case("/robots.txt") {
+            return true;
+        }
+        let target = match url.query() {
+            Some(q) => format!("{}?{}", url.path(), q),
+            None => url.path().to_string(),
+        };
+        let mut best: Option<(usize, bool)> = None;
+        for rule in &self.rules {
+            if robots_pattern_matches(&rule.pattern, &target) {
+                let len = rule.pattern.len();
+                match best {
+                    None => best = Some((len, rule.allow)),
+                    Some((best_len, best_allow))
+                        if len > best_len || (len == best_len && rule.allow && !best_allow) =>
+                    {
+                        best = Some((len, rule.allow));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        best.is_none_or(|(_, allow)| allow)
+    }
+}
+
+struct RobotsCache {
+    origins: Mutex<HashMap<String, Arc<OnceCell<Arc<RobotsRules>>>>>,
+}
+
+impl RobotsCache {
+    fn new() -> Self {
+        Self {
+            origins: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn origin_key(url: &url::Url) -> String {
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        match url.port() {
+            Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+            None => format!("{}://{}", url.scheme(), host),
+        }
+    }
+
+    async fn fetch_rules(
+        origin: &str,
+        client: &reqwest::Client,
+        onion_client: &reqwest::Client,
+    ) -> Arc<RobotsRules> {
+        let Ok(mut current_url) = url::Url::parse(&format!("{}/robots.txt", origin)) else {
+            return Arc::new(RobotsRules::allow_all());
+        };
+        for _ in 0..5 {
+            let http = if is_onion_url(current_url.as_str()) {
+                onion_client
+            } else {
+                client
+            };
+            let Ok(resp) = http
+                .get(current_url.as_str())
+                .header("Accept", "text/plain,*/*")
+                .send()
+                .await
+            else {
+                return Arc::new(RobotsRules::allow_all());
+            };
+            let status = resp.status();
+            if matches!(
+                status,
+                reqwest::StatusCode::MOVED_PERMANENTLY
+                    | reqwest::StatusCode::FOUND
+                    | reqwest::StatusCode::SEE_OTHER
+                    | reqwest::StatusCode::TEMPORARY_REDIRECT
+                    | reqwest::StatusCode::PERMANENT_REDIRECT
+            ) {
+                if let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if let Ok(next) = current_url.join(loc) {
+                        current_url = next;
+                        continue;
+                    }
+                }
+                return Arc::new(RobotsRules::allow_all());
+            }
+            if status.is_success() {
+                if let Ok(text) = resp.text().await {
+                    return Arc::new(RobotsRules::parse(&text, "scrippiscrappa"));
+                }
+            }
+            return Arc::new(RobotsRules::allow_all());
+        }
+        Arc::new(RobotsRules::allow_all())
+    }
+
+    async fn is_allowed(
+        &self,
+        url: &url::Url,
+        client: &reqwest::Client,
+        onion_client: &reqwest::Client,
+    ) -> bool {
+        if url.path().eq_ignore_ascii_case("/robots.txt") {
+            return true;
+        }
+        let origin = Self::origin_key(url);
+        let cell = {
+            let mut map = self.origins.lock().await;
+            map.entry(origin.clone())
+                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .clone()
+        };
+        let rules = cell
+            .get_or_init(|| Self::fetch_rules(&origin, client, onion_client))
+            .await;
+        rules.is_allowed(url)
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, data);
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", byte);
+    }
+    hex
+}
+
+fn format_utc_iso8601(time: SystemTime) -> String {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let total_secs = duration.as_secs() as i64;
+    let millis = duration.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        year, month, day, hour, minute, second, millis
+    )
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeMap {
+    schema_version: u32,
+    tool: ScrapeMapTool,
+    scrape: ScrapeMeta,
+    summary: ScrapeSummary,
+    integrity: ScrapeIntegrity,
+    files: Vec<ScrapeFileEntry>,
+    skipped: Vec<ScrapeSkippedEntry>,
+    failed: Vec<ScrapeFailedEntry>,
+    tree: TreeNode,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeMapTool {
+    name: String,
+    version: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeMeta {
+    start_url: String,
+    domain: String,
+    started_at: String,
+    finished_at: String,
+    duration_ms: u64,
+    options: ScrapeOptions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeOptions {
+    connections: usize,
+    depth: usize,
+    subdomains: String,
+    no_limits: bool,
+    common: bool,
+    ethical: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeSummary {
+    downloaded: u64,
+    failed: u64,
+    skipped: u64,
+    total_bytes: u64,
+    status_counts: BTreeMap<String, u64>,
+    domains: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeIntegrity {
+    algorithm: String,
+    file_count: usize,
+    total_bytes: u64,
+    manifest_hash: String,
+    tree_hash: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeFileEntry {
+    url: String,
+    final_url: String,
+    path: String,
+    status: u16,
+    content_type: String,
+    kind: String,
+    size: u64,
+    sha256: String,
+    depth: usize,
+    redirected: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeSkippedEntry {
+    url: String,
+    reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrapeFailedEntry {
+    url: String,
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TreeNode {
+    name: String,
+    path: String,
+    #[serde(rename = "type")]
+    node_type: String,
+    size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_count: Option<usize>,
+    sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Vec<TreeNode>>,
+}
+
+#[derive(Default)]
+struct DirBuilder {
+    dirs: BTreeMap<String, DirBuilder>,
+    files: BTreeMap<String, (String, u64, String)>,
+}
+
+impl DirBuilder {
+    fn insert(&mut self, rel_path: &str, size: u64, sha256: &str) {
+        let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() {
+            return;
+        }
+        let mut current = self;
+        for dir in &parts[..parts.len() - 1] {
+            current = current.dirs.entry((*dir).to_string()).or_default();
+        }
+        let filename = parts[parts.len() - 1].to_string();
+        current
+            .files
+            .insert(filename, (rel_path.to_string(), size, sha256.to_string()));
+    }
+
+    fn build(self, name: &str, path: &str) -> TreeNode {
+        let mut children = Vec::new();
+        let mut total_size = 0u64;
+        let mut file_count = 0usize;
+        let mut hash_input = String::new();
+
+        for (dir_name, sub) in self.dirs {
+            let child_path = if path.is_empty() {
+                dir_name.clone()
+            } else {
+                format!("{}/{}", path, dir_name)
+            };
+            let node = sub.build(&dir_name, &child_path);
+            total_size += node.size;
+            file_count += node.file_count.unwrap_or(0);
+            hash_input.push_str(&format!("dir:{}\0{}\n", node.name, node.sha256));
+            children.push(node);
+        }
+
+        for (file_name, (rel_path, size, sha256)) in self.files {
+            total_size += size;
+            file_count += 1;
+            hash_input.push_str(&format!("file:{}\0{}\0{}\n", file_name, size, sha256));
+            children.push(TreeNode {
+                name: file_name,
+                path: rel_path,
+                node_type: "file".to_string(),
+                size,
+                file_count: None,
+                sha256,
+                children: None,
+            });
+        }
+
+        let dir_hash = sha256_hex(hash_input.as_bytes());
+        TreeNode {
+            name: name.to_string(),
+            path: path.to_string(),
+            node_type: "dir".to_string(),
+            size: total_size,
+            file_count: Some(file_count),
+            sha256: dir_hash,
+            children: Some(children),
+        }
+    }
+}
+
+fn build_integrity_and_tree(
+    domain: &str,
+    files: &[ScrapeFileEntry],
+) -> (ScrapeIntegrity, TreeNode) {
+    let mut final_disk_files: BTreeMap<String, (u64, String)> = BTreeMap::new();
+    for entry in files {
+        final_disk_files.insert(entry.path.clone(), (entry.size, entry.sha256.clone()));
+    }
+
+    let mut manifest_input = String::new();
+    let mut builder = DirBuilder::default();
+    let mut total_bytes = 0u64;
+    for (path, (size, hash)) in &final_disk_files {
+        total_bytes += *size;
+        manifest_input.push_str(&format!("{}\0{}\0{}\n", path, size, hash));
+        builder.insert(path, *size, hash);
+    }
+
+    let tree = builder.build(domain, "");
+    let integrity = ScrapeIntegrity {
+        algorithm: "sha256".to_string(),
+        file_count: final_disk_files.len(),
+        total_bytes,
+        manifest_hash: sha256_hex(manifest_input.as_bytes()),
+        tree_hash: tree.sha256.clone(),
+    };
+    (integrity, tree)
+}
+
+fn common_file_urls(base: &url::Url) -> Vec<String> {
+    COMMON_PATHS
+        .iter()
+        .filter_map(|path| resolve_url(base, path).map(|u| u.to_string()))
+        .collect()
+}
+
+fn extract_robots_urls(text: &str, base: &url::Url, dm: &DomainMatch) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.len() < 8 || !line.as_bytes()[..8].eq_ignore_ascii_case(b"sitemap:") {
+                return None;
+            }
+            resolve_url(base, line[8..].trim())
+                .filter(|r| dm.matches(r.host_str()))
+                .map(|r| r.to_string())
+        })
+        .collect()
+}
+
+fn extract_sitemap_urls(xml: &str, base: &url::Url, dm: &DomainMatch) -> Vec<String> {
+    let lower = xml.to_ascii_lowercase();
+    let mut urls = Vec::new();
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find("<loc") {
+        let tag_start = search + rel;
+        let Some(gt_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let content_start = tag_start + gt_rel + 1;
+        let Some(end_rel) = lower[content_start..].find("</loc>") else {
+            break;
+        };
+        let content_end = content_start + end_rel;
+        let raw = xml[content_start..content_end].trim();
+        let raw = raw
+            .strip_prefix("<![CDATA[")
+            .and_then(|s| s.strip_suffix("]]>"))
+            .unwrap_or(raw)
+            .trim();
+        let unescaped = raw.replace("&amp;", "&");
+        if let Some(r) = resolve_url(base, &unescaped).filter(|r| dm.matches(r.host_str())) {
+            urls.push(r.to_string());
+        }
+        search = content_end + "</loc>".len();
+    }
+    urls
 }
 
 #[tokio::main]
@@ -632,20 +1647,17 @@ async fn main() -> Result<()> {
     let domain = parsed.host_str().context("no host")?.to_string();
     let domain_match = DomainMatch::new(&domain, args.subdomains.as_deref());
 
+    let subdomains_label = match &domain_match {
+        DomainMatch::Exact(_) => "disabled".to_string(),
+        DomainMatch::AnySub(_) => "all".to_string(),
+        DomainMatch::List(_, subs) if subs.is_empty() => "none".to_string(),
+        DomainMatch::List(_, subs) => subs.join(","),
+    };
+
     eprintln!("{}{}scrippiscrappa{}", BOLD, CYAN, RESET);
     eprintln!("  {}url:{}    {}", DIM, RESET, start_url);
     eprintln!("  {}host:{}   {}", DIM, RESET, domain);
-    eprintln!(
-        "  {}subs:{}   {}",
-        DIM,
-        RESET,
-        match &domain_match {
-            DomainMatch::Exact(_) => "disabled".to_string(),
-            DomainMatch::AnySub(_) => "all".to_string(),
-            DomainMatch::List(_, subs) if subs.is_empty() => "none".to_string(),
-            DomainMatch::List(_, subs) => subs.join(","),
-        }
-    );
+    eprintln!("  {}subs:{}   {}", DIM, RESET, subdomains_label);
     eprintln!("  {}conn:{}   {}", DIM, RESET, args.connections);
     eprintln!(
         "  {}depth:{}  {}",
@@ -659,14 +1671,24 @@ async fn main() -> Result<()> {
     );
     eprintln!("  {}out:{}    {}", DIM, RESET, args.output.display());
     eprintln!("  {}tor:{}    {} (.onion)", DIM, RESET, args.tor_proxy);
+    if args.common {
+        eprintln!("  {}common:{} enabled", DIM, RESET);
+    }
+    if args.ethical {
+        eprintln!("  {}ethical:{} enabled (robots.txt)", DIM, RESET);
+    }
+    if args.scrapemap {
+        eprintln!("  {}map:{}    scrapemap.json", DIM, RESET);
+    }
     eprintln!();
 
+    let started_at = SystemTime::now();
     let out_dir = args.output.canonicalize().unwrap_or(args.output.clone());
     // Initialize HTTP client with connection pooling, compression, and timeouts
     let client = reqwest::Client::builder()
         .user_agent("scrippiscrappa/0.1.0")
         .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(reqwest::redirect::Policy::none())
         .gzip(true)
         .brotli(true)
         .deflate(true)
@@ -678,11 +1700,13 @@ async fn main() -> Result<()> {
         .user_agent("scrippiscrappa/0.1.0")
         .proxy(reqwest::Proxy::all(&args.tor_proxy).context("invalid --tor-proxy")?)
         .timeout(Duration::from_secs(120))
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(reqwest::redirect::Policy::none())
         .gzip(true)
         .brotli(true)
         .deflate(true)
         .build()?;
+
+    let robots_cache = args.ethical.then(|| Arc::new(RobotsCache::new()));
 
     // Initialize shared crawl state (visited URLs, statistics, concurrency control)
     let state = Arc::new(CrawlState {
@@ -692,6 +1716,10 @@ async fn main() -> Result<()> {
         queued: AtomicUsize::new(0),
         speed_log: StdMutex::new(VecDeque::new()),
         failed_urls: StdMutex::new(Vec::new()),
+        record_map: args.scrapemap,
+        map_files: StdMutex::new(Vec::new()),
+        map_skipped: StdMutex::new(Vec::new()),
+        map_failed: StdMutex::new(Vec::new()),
     });
     // Track which domains were successfully downloaded (for archiving)
     let successful_domains: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -706,7 +1734,17 @@ async fn main() -> Result<()> {
         state.visited.lock().await.insert(start_url.clone());
     }
     state.queued.fetch_add(1, Ordering::Relaxed);
-    tx.send((start_url, 0))?;
+    tx.send((start_url.clone(), 0))?;
+
+    if args.common {
+        for common_url in common_file_urls(&parsed) {
+            let mut v = state.visited.lock().await;
+            if v.insert(common_url.clone()) {
+                drop(v);
+                enqueue(common_url, 0, args.depth, &state, &tx, args.no_limits);
+            }
+        }
+    }
 
     let t0 = Instant::now();
     let mut last_progress_print = Instant::now();
@@ -729,11 +1767,12 @@ async fn main() -> Result<()> {
                         state.active_tasks.fetch_add(1, Ordering::Relaxed);
 
                         // Clone all required data for the spawned task
-                        let (c, oc, o, dm, s, tx, rtx, md, nl, successful_domains, retries) = (
+                        let (c, oc, o, dm, robots, s, tx, rtx, md, nl, successful_domains, retries) = (
                             client.clone(),
                             onion_client.clone(),
                             out_dir.join(&domain),
                             domain_match.clone(),
+                            robots_cache.clone(),
                             state.clone(),
                             tx.clone(),
                             rtx.clone(),
@@ -746,83 +1785,160 @@ async fn main() -> Result<()> {
                         // Spawn async worker to download URL and process results
                         tokio::spawn(async move {
                             let _permit = permit;  // Release permit when task completes
-                            let t1 = Instant::now();
 
-                            let mut last_error = None;
-                            let mut download_success = false;
-                            let mut body = Vec::new();
-                            let mut ct = String::new();
+                            let mut last_error: Option<String> = None;
+                            let mut downloaded = None;
+                            let mut redirect_skip = None;
+                            let mut robots_skip = None;
 
-                            for attempt in 0..retries {
-                                match download_url(&c, &oc, &url).await {
-                                    Ok((b, ctype)) => {
-                                        body = b;
-                                        ct = ctype;
-                                        download_success = true;
+                            let max_attempts = retries.max(1);
+                            for attempt in 0..max_attempts {
+                                match download_url(&c, &oc, &url, &dm, robots.as_deref()).await {
+                                    Ok(DownloadOutcome::Downloaded(d)) => {
+                                        downloaded = Some(d);
+                                        break;
+                                    }
+                                    Ok(DownloadOutcome::OutOfScopeRedirect { status, target }) => {
+                                        redirect_skip = Some((status, target));
+                                        break;
+                                    }
+                                    Ok(DownloadOutcome::DisallowedByRobots { url: blocked }) => {
+                                        robots_skip = Some(blocked);
+                                        break;
+                                    }
+                                    Ok(DownloadOutcome::Fatal(err)) => {
+                                        last_error = Some(err);
                                         break;
                                     }
                                     Err(e) => {
-                                        last_error = Some(e);
-                                        if attempt < retries - 1 {
-                                            tokio::time::sleep(Duration::from_millis(100 * (attempt + 1) as u64)).await;
+                                        last_error = Some(format!("{:#}", e));
+                                        if attempt + 1 < max_attempts {
+                                            tokio::time::sleep(Duration::from_millis(
+                                                100 * (attempt + 1) as u64,
+                                            ))
+                                            .await;
                                         }
                                     }
                                 }
                             }
 
-                            if download_success {
-                                let el = t1.elapsed().as_secs_f64();
+                            if let Some((status, target)) = redirect_skip {
+                                let target_str = target.to_string();
+                                let _ = rtx.send(DownloadResult {
+                                    url: url.clone(),
+                                    success: false,
+                                    error: Some(format!("redirected out of scope → {}", target_str)),
+                                    status: Some(status.as_u16()),
+                                    skipped: true,
+                                    url_type: classify_url("", &url),
+                                });
+                                s.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                                if s.record_map {
+                                    s.map_skipped.lock().unwrap().push(ScrapeSkippedEntry {
+                                        url: url.clone(),
+                                        reason: "out_of_scope_redirect".to_string(),
+                                        status: Some(status.as_u16()),
+                                        target: Some(target_str),
+                                    });
+                                }
+                            } else if let Some(blocked) = robots_skip {
+                                let blocked_str = blocked.to_string();
+                                let _ = rtx.send(DownloadResult {
+                                    url: url.clone(),
+                                    success: false,
+                                    error: Some("disallowed by robots.txt".to_string()),
+                                    status: None,
+                                    skipped: true,
+                                    url_type: classify_url("", &url),
+                                });
+                                s.stats.skipped.fetch_add(1, Ordering::Relaxed);
+                                if s.record_map {
+                                    s.map_skipped.lock().unwrap().push(ScrapeSkippedEntry {
+                                        url: url.clone(),
+                                        reason: "robots_txt".to_string(),
+                                        status: None,
+                                        target: (blocked_str != url).then_some(blocked_str),
+                                    });
+                                }
+                            } else if let Some(d) = downloaded {
+                                let Downloaded {
+                                    body,
+                                    content_type: ct,
+                                    status,
+                                    final_url,
+                                } = d;
                                 let sz = body.len();
-                                let spd = if el > 0.0 { sz as f64 / el } else { 0.0 };
-                                let parsed = url::Url::parse(&url).ok();
-                                let same = dm.matches(parsed.as_ref().and_then(|u| u.host_str()));
-                                let fp = parsed
-                                    .as_ref()
-                                    .map(url_to_filepath)
-                                    .unwrap_or_else(|| PathBuf::from("unknown"));
+                                let final_url_string = final_url.to_string();
+                                {
+                                    let mut v = s.visited.lock().await;
+                                    v.insert(final_url_string.clone());
+                                }
+                                let same = dm.matches(final_url.host_str());
+                                let fp = url_to_filepath(&final_url);
+                                let ut = classify_url(&ct, final_url.as_str());
 
                                 if let Err(e) = save_file(&o.join(&fp), &body).await {
+                                    let err_str = format!("{}", e);
                                     let _ = rtx.send(DownloadResult {
                                         url: url.clone(),
-                                        size: sz,
-                                        speed: spd,
-                                        elapsed: el,
                                         success: false,
-                                        error: Some(format!("{}", e)),
-                                        url_type: classify_url(&ct, &url),
+                                        error: Some(err_str.clone()),
+                                        status: Some(status.as_u16()),
+                                        skipped: false,
+                                        url_type: ut,
                                     });
                                     s.stats.failed.fetch_add(1, Ordering::Relaxed);
                                     {
                                         let mut failed = s.failed_urls.lock().unwrap();
                                         failed.push(url.clone());
                                     }
+                                    if s.record_map {
+                                        s.map_failed.lock().unwrap().push(ScrapeFailedEntry {
+                                            url: url.clone(),
+                                            error: err_str,
+                                            status: Some(status.as_u16()),
+                                        });
+                                    }
                                 } else {
-                                    let ut = classify_url(&ct, &url);
-                                    if let Some(host) = parsed.as_ref().and_then(|u| u.host_str()) {
+                                    if let Some(host) = final_url.host_str() {
                                         successful_domains.lock().await.insert(host.to_string());
                                     }
                                     {
                                         let mut log = s.speed_log.lock().unwrap();
                                         log.push_back((Instant::now(), sz as u64));
                                     }
+                                    if s.record_map {
+                                        let rel_path = fp.to_string_lossy().replace('\\', "/");
+                                        s.map_files.lock().unwrap().push(ScrapeFileEntry {
+                                            url: url.clone(),
+                                            final_url: final_url_string.clone(),
+                                            path: rel_path,
+                                            status: status.as_u16(),
+                                            content_type: ct.clone(),
+                                            kind: ut.as_str().to_string(),
+                                            size: sz as u64,
+                                            sha256: sha256_hex(&body),
+                                            depth,
+                                            redirected: final_url_string != url,
+                                        });
+                                    }
                                     let _ = rtx.send(DownloadResult {
                                         url: url.clone(),
-                                        size: sz,
-                                        speed: spd,
-                                        elapsed: el,
                                         success: true,
                                         error: None,
+                                        status: Some(status.as_u16()),
+                                        skipped: false,
                                         url_type: ut,
                                     });
                                     s.stats.downloaded.fetch_add(1, Ordering::Relaxed);
                                     s.stats.bytes.fetch_add(sz as u64, Ordering::Relaxed);
                                 }
 
-                                if same && ct.contains("text/html") {
-                                    if let (Ok(h), Some(p)) =
-                                        (std::str::from_utf8(&body), parsed.as_ref())
-                                    {
-                                        for link in extract_links(h, p, &dm) {
+                                let extractable = same && status.is_success();
+                                let ct_lower = ct.to_ascii_lowercase();
+                                if extractable && ct_lower.contains("text/html") {
+                                    if let Ok(h) = std::str::from_utf8(&body) {
+                                        for link in extract_links(h, &final_url, &dm) {
                                             if !is_sane_url(&link, nl) {
                                                 continue;
                                             }
@@ -835,12 +1951,10 @@ async fn main() -> Result<()> {
                                     }
                                 }
 
-                                if same && ct.contains("text/css") {
-                                    if let (Ok(css), Some(p)) =
-                                        (std::str::from_utf8(&body), parsed.as_ref())
-                                    {
+                                if extractable && ct_lower.contains("text/css") {
+                                    if let Ok(css) = std::str::from_utf8(&body) {
                                         for href in extract_css_urls(css) {
-                                            if let Some(r) = resolve_url(p, &href) {
+                                            if let Some(r) = resolve_url(&final_url, &href) {
                                                 if dm.matches(r.host_str()) {
                                                     let rs = r.to_string();
                                                     if !is_sane_url(&rs, nl) {
@@ -856,22 +1970,62 @@ async fn main() -> Result<()> {
                                         }
                                     }
                                 }
+
+                                if extractable
+                                    && final_url.path().eq_ignore_ascii_case("/robots.txt")
+                                {
+                                    if let Ok(robots) = std::str::from_utf8(&body) {
+                                        for link in extract_robots_urls(robots, &final_url, &dm) {
+                                            if !is_sane_url(&link, nl) {
+                                                continue;
+                                            }
+                                            let mut v = s.visited.lock().await;
+                                            if v.insert(link.clone()) {
+                                                drop(v);
+                                                enqueue(link, depth + 1, md, &s, &tx, nl);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if extractable
+                                    && (ct_lower.contains("xml")
+                                        || final_url.path().to_ascii_lowercase().ends_with(".xml"))
+                                {
+                                    if let Ok(xml) = std::str::from_utf8(&body) {
+                                        for link in extract_sitemap_urls(xml, &final_url, &dm) {
+                                            if !is_sane_url(&link, nl) {
+                                                continue;
+                                            }
+                                            let mut v = s.visited.lock().await;
+                                            if v.insert(link.clone()) {
+                                                drop(v);
+                                                enqueue(link, depth + 1, md, &s, &tx, nl);
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
-                                let el = t1.elapsed().as_secs_f64();
-                                let err = last_error.map(|e| format!("{:#}", e)).unwrap_or_else(|| "max retries".to_string());
+                                let err = last_error.unwrap_or_else(|| "max retries".to_string());
                                 let _ = rtx.send(DownloadResult {
                                     url: url.clone(),
-                                    size: 0,
-                                    speed: 0.0,
-                                    elapsed: el,
                                     success: false,
-                                    error: Some(err),
+                                    error: Some(err.clone()),
+                                    status: None,
+                                    skipped: false,
                                     url_type: classify_url("", &url),
                                 });
                                 s.stats.failed.fetch_add(1, Ordering::Relaxed);
                                 {
                                     let mut failed = s.failed_urls.lock().unwrap();
                                     failed.push(url.clone());
+                                }
+                                if s.record_map {
+                                    s.map_failed.lock().unwrap().push(ScrapeFailedEntry {
+                                        url: url.clone(),
+                                        error: err,
+                                        status: None,
+                                    });
                                 }
                             }
                             s.queued.fetch_sub(1, Ordering::Relaxed);
@@ -945,11 +2099,91 @@ async fn main() -> Result<()> {
         };
         if !failed.is_empty() {
             eprintln!();
-            eprintln!("{}Failed URLs ({}):{}", RED, BOLD, RESET);
+            eprintln!("{}{}Failed URLs ({}):{}", RED, BOLD, failed.len(), RESET);
             for url in failed {
                 eprintln!("  {}", url);
             }
         }
+    }
+
+    if args.scrapemap {
+        let finished_at = SystemTime::now();
+        let mut files = {
+            let mut guard = state.map_files.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        files.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.url.cmp(&b.url)));
+
+        let mut skipped = {
+            let mut guard = state.map_skipped.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        skipped.sort_by(|a, b| a.url.cmp(&b.url).then_with(|| a.reason.cmp(&b.reason)));
+
+        let mut failed_entries = {
+            let mut guard = state.map_failed.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        failed_entries.sort_by(|a, b| a.url.cmp(&b.url).then_with(|| a.error.cmp(&b.error)));
+
+        let mut status_counts: BTreeMap<String, u64> = BTreeMap::new();
+        for f in &files {
+            *status_counts.entry(f.status.to_string()).or_insert(0) += 1;
+        }
+
+        let mut crawled_domains: Vec<String> =
+            successful_domains.lock().await.iter().cloned().collect();
+        crawled_domains.sort();
+
+        let (integrity, tree) = build_integrity_and_tree(&domain, &files);
+        let scrapemap = ScrapeMap {
+            schema_version: 1,
+            tool: ScrapeMapTool {
+                name: env!("CARGO_PKG_NAME").to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            },
+            scrape: ScrapeMeta {
+                start_url: start_url.clone(),
+                domain: domain.clone(),
+                started_at: format_utc_iso8601(started_at),
+                finished_at: format_utc_iso8601(finished_at),
+                duration_ms: el.as_millis() as u64,
+                options: ScrapeOptions {
+                    connections: args.connections,
+                    depth: args.depth,
+                    subdomains: subdomains_label,
+                    no_limits: args.no_limits,
+                    common: args.common,
+                    ethical: args.ethical,
+                },
+            },
+            summary: ScrapeSummary {
+                downloaded: dl,
+                failed: fl,
+                skipped: sk,
+                total_bytes: bt,
+                status_counts,
+                domains: crawled_domains,
+            },
+            integrity,
+            files,
+            skipped,
+            failed: failed_entries,
+            tree,
+        };
+
+        let map_path = out_dir.join(&domain).join("scrapemap.json");
+        let json = serde_json::to_vec_pretty(&scrapemap)?;
+        save_file(&map_path, &json).await?;
+        eprintln!(
+            "  {}map{} → {}{}{} ({})",
+            BOLD,
+            RESET,
+            DIM,
+            map_path.display(),
+            RESET,
+            fmt_size(json.len())
+        );
     }
 
     if args.archive_7z || args.archive_zip {
@@ -1016,4 +2250,809 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_hygiene_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse(argv: &[&str]) -> Args {
+        Args::try_parse_from(argv).expect("arguments should parse")
+    }
+
+    #[test]
+    fn parses_cli_without_subdomains() {
+        let args = parse(&["scrippiscrappa", "example.com"]);
+
+        assert_eq!(args.url, "example.com");
+        assert_eq!(args.subdomains, None);
+    }
+
+    #[test]
+    fn bare_subdomains_flag_does_not_consume_url() {
+        let cases: &[&[&str]] = &[
+            &["scrippiscrappa", "example.com", "-s"],
+            &["scrippiscrappa", "-s", "example.com"],
+            &["scrippiscrappa", "--subdomains", "example.com"],
+        ];
+
+        for argv in cases {
+            let args = parse(argv);
+            assert_eq!(args.url, "example.com");
+            assert_eq!(args.subdomains.as_deref(), Some("*"));
+        }
+    }
+
+    #[test]
+    fn subdomain_lists_require_equals() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["scrippiscrappa", "-s=www,blog", "example.com"],
+                "www,blog",
+            ),
+            (
+                &["scrippiscrappa", "--subdomains=www,blog", "example.com"],
+                "www,blog",
+            ),
+            (&["scrippiscrappa", "-s=*", "example.com"], "*"),
+        ];
+
+        for (argv, expected) in cases {
+            let args = parse(argv);
+            assert_eq!(args.url, "example.com");
+            assert_eq!(args.subdomains.as_deref(), Some(*expected));
+        }
+    }
+
+    #[test]
+    fn exact_domain_match_is_case_insensitive_and_strict() {
+        let dm = DomainMatch::new("ExAmPlE.CoM", None);
+
+        assert!(dm.matches(Some("example.com")));
+        assert!(dm.matches(Some("EXAMPLE.COM")));
+        assert!(!dm.matches(Some("www.example.com")));
+        assert!(!dm.matches(Some("notexample.com")));
+        assert!(!dm.matches(Some("")));
+        assert!(!dm.matches(None));
+    }
+
+    #[test]
+    fn any_subdomain_match_is_case_insensitive_and_strict() {
+        let dm = DomainMatch::new("ExAmPlE.CoM", Some("*"));
+
+        assert!(dm.matches(Some("example.com")));
+        assert!(dm.matches(Some("www.example.com")));
+        assert!(dm.matches(Some("Deep.WWW.Example.COM")));
+        assert!(!dm.matches(Some("notexample.com")));
+        assert!(!dm.matches(Some("example.com.evil.test")));
+        assert!(!dm.matches(None));
+    }
+
+    #[test]
+    fn subdomain_list_match_is_case_insensitive_and_ignores_empty_entries() {
+        let dm = DomainMatch::new("ExAmPlE.CoM", Some("WWW, blog,,docs"));
+
+        assert!(dm.matches(Some("example.com")));
+        assert!(dm.matches(Some("www.example.com")));
+        assert!(dm.matches(Some("BLOG.EXAMPLE.COM")));
+        assert!(dm.matches(Some("docs.example.com")));
+        assert!(!dm.matches(Some("api.example.com")));
+        assert!(!dm.matches(Some("wwwexample.com")));
+        assert!(!dm.matches(Some("notexample.com")));
+
+        let empty = DomainMatch::new("example.com", Some(""));
+        assert!(empty.matches(Some("EXAMPLE.COM")));
+        assert!(!empty.matches(Some("www.example.com")));
+    }
+
+    #[test]
+    fn parses_common_flag_and_builds_common_urls() {
+        let args = parse(&["scrippiscrappa", "--common", "example.com/blog/post"]);
+        assert!(args.common);
+        let base = url::Url::parse("https://example.com/blog/post").unwrap();
+        let urls = common_file_urls(&base);
+        assert!(urls.iter().any(|u| u == "https://example.com/robots.txt"));
+        assert!(urls.iter().any(|u| u == "https://example.com/sitemap.xml"));
+        assert!(urls.iter().any(|u| u == "https://example.com/404.html"));
+        assert!(urls
+            .iter()
+            .any(|u| u == "https://example.com/.well-known/security.txt"));
+    }
+
+    #[test]
+    fn extracts_robots_and_sitemap_urls_in_scope() {
+        let base = url::Url::parse("https://example.com/robots.txt").unwrap();
+        let dm = DomainMatch::new("example.com", None);
+        let robots = "User-agent: *\nSitemap: https://example.com/sitemap.xml # main\nSitemap: https://other.com/s.xml\n";
+        assert_eq!(
+            extract_robots_urls(robots, &base, &dm),
+            vec!["https://example.com/sitemap.xml"]
+        );
+
+        let xml = r#"
+<urlset>
+  <url><loc>https://example.com/a?x=1&amp;y=2</loc></url>
+  <url><loc><![CDATA[https://example.com/b#frag]]></loc></url>
+  <url><loc>https://other.com/skip</loc></url>
+</urlset>
+"#;
+        assert_eq!(
+            extract_sitemap_urls(xml, &base, &dm),
+            vec!["https://example.com/a?x=1&y=2", "https://example.com/b"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod url_path_tests {
+    use super::*;
+
+    fn filepath(url: &str) -> PathBuf {
+        url_to_filepath(&url::Url::parse(url).unwrap())
+    }
+
+    fn filepath_string(url: &str) -> String {
+        filepath(url).to_string_lossy().replace('\\', "/")
+    }
+
+    fn file_name_string(path: &Path) -> String {
+        path.file_name().unwrap().to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn fragments_are_stripped_from_normalized_and_resolved_urls() {
+        assert_eq!(
+            normalize_url("example.com/page#a").unwrap(),
+            "https://example.com/page"
+        );
+        assert_eq!(
+            normalize_url("https://example.com/#top").unwrap(),
+            "https://example.com/"
+        );
+
+        let base = url::Url::parse("https://example.com/dir/page").unwrap();
+        assert_eq!(
+            resolve_url(&base, "child#section").unwrap().as_str(),
+            "https://example.com/dir/child"
+        );
+        assert!(resolve_url(&base, "#section").is_none());
+    }
+
+    #[test]
+    fn distinct_query_strings_produce_distinct_paths() {
+        let same_a = filepath_string("https://example.com/same?a=1");
+        let same_b = filepath_string("https://example.com/same?a=2");
+        assert_eq!(same_a, "example.com/same/index_a=1.html");
+        assert_eq!(same_b, "example.com/same/index_a=2.html");
+        assert_ne!(same_a, same_b);
+
+        let app_v1 = filepath_string("https://example.com/app.js?v=1");
+        let app_v2 = filepath_string("https://example.com/app.js?v=2");
+        assert_eq!(app_v1, "example.com/app_v=1.js");
+        assert_eq!(app_v2, "example.com/app_v=2.js");
+        assert_ne!(app_v1, app_v2);
+
+        let root_p1 = filepath_string("https://example.com/?p=1");
+        let root_p2 = filepath_string("https://example.com/?p=2");
+        assert_eq!(root_p1, "example.com/index_p=1.html");
+        assert_eq!(root_p2, "example.com/index_p=2.html");
+        assert_ne!(root_p1, root_p2);
+    }
+
+    #[test]
+    fn percent_encoded_names_are_decoded() {
+        assert_eq!(
+            filepath_string("https://example.com/My%20Folder/file%20name%20%281%29.pdf"),
+            "example.com/My Folder/file name (1).pdf"
+        );
+        assert_eq!(
+            filepath_string("https://example.com/caf%C3%A9/%C3%A9tro.pdf"),
+            "example.com/café/étro.pdf"
+        );
+        assert_eq!(
+            filepath_string("https://example.com/search?q=hello%20world"),
+            "example.com/search/index_q=hello world.html"
+        );
+        assert!(
+            filepath_string("https://example.com/file%FFname.txt").contains("file\u{fffd}name.txt")
+        );
+    }
+
+    #[test]
+    fn long_file_segments_are_capped_with_hashes_and_keep_extensions() {
+        let stem_a = format!("{}a", "x".repeat(150));
+        let stem_b = format!("{}b", "x".repeat(150));
+        let url_a = format!("https://example.com/assets/{}.css", stem_a);
+        let url_b = format!("https://example.com/assets/{}.css", stem_b);
+
+        let name_a = file_name_string(&filepath(&url_a));
+        let name_b = file_name_string(&filepath(&url_b));
+        assert!(name_a.len() <= MAX_PATH_COMPONENT_BYTES);
+        assert!(name_b.len() <= MAX_PATH_COMPONENT_BYTES);
+        assert!(name_a.ends_with(".css"));
+        assert!(name_b.ends_with(".css"));
+        assert_ne!(name_a, name_b);
+        assert_eq!(name_a, file_name_string(&filepath(&url_a)));
+    }
+
+    #[test]
+    fn long_percent_encoded_directory_segments_are_decoded_capped_and_distinct() {
+        let encoded_a = format!("{}a", "x%20".repeat(40));
+        let encoded_b = format!("{}b", "x%20".repeat(40));
+        let path_a = filepath(&format!("https://example.com/{}/", encoded_a));
+        let path_b = filepath(&format!("https://example.com/{}/", encoded_b));
+        let component_a = path_a
+            .components()
+            .nth(1)
+            .unwrap()
+            .as_os_str()
+            .to_string_lossy()
+            .into_owned();
+        let component_b = path_b
+            .components()
+            .nth(1)
+            .unwrap()
+            .as_os_str()
+            .to_string_lossy()
+            .into_owned();
+
+        assert!(component_a.len() <= MAX_PATH_COMPONENT_BYTES);
+        assert!(!component_a.contains("%20"));
+        assert_ne!(component_a, component_b);
+    }
+
+    #[test]
+    fn long_queries_are_capped_on_utf8_boundaries_with_distinct_hashes() {
+        let query_a = format!("q={}a", "x".repeat(100));
+        let query_b = format!("q={}b", "x".repeat(100));
+        let url_a = format!("https://example.com/?{}", query_a);
+        let url_b = format!("https://example.com/?{}", query_b);
+        let name_a = file_name_string(&filepath(&url_a));
+        let name_b = file_name_string(&filepath(&url_b));
+
+        assert!(name_a.len() <= MAX_PATH_COMPONENT_BYTES);
+        assert!(name_a.starts_with("index_q="));
+        assert!(name_a.ends_with(".html"));
+        assert_ne!(name_a, name_b);
+        assert_eq!(name_a, file_name_string(&filepath(&url_a)));
+
+        let unicode_query = "é".repeat(40);
+        let unicode_name = file_name_string(&filepath(&format!(
+            "https://example.com/?q={}",
+            unicode_query
+        )));
+        assert!(unicode_name.len() <= MAX_PATH_COMPONENT_BYTES);
+        assert!(unicode_name.ends_with(".html"));
+    }
+
+    #[test]
+    fn windows_illegal_trailing_dot_space_and_reserved_names_are_safe() {
+        assert_eq!(
+            sanitize_path_component("a:b?c*d<e>f|g\"h\u{1}\u{7f}", false),
+            "a_b_c_d_e_f_g_h__"
+        );
+        assert_eq!(sanitize_path_component("folder  ...", false), "folder");
+        assert_eq!(sanitize_path_component(".", false), "_");
+        assert_eq!(sanitize_path_component("..", false), "__");
+        assert_eq!(
+            filepath_string("https://example.com/folder%20./file.pdf%20"),
+            "example.com/folder/file.pdf"
+        );
+        assert_eq!(
+            filepath_string("https://example.com/a%3Ab/i%5Cj.txt"),
+            "example.com/a_b/i_j.txt"
+        );
+        assert_eq!(
+            filepath_string("https://example.com/CON/nul.html"),
+            "example.com/_CON/_nul.html"
+        );
+    }
+
+    #[test]
+    fn host_remains_first_path_component() {
+        let path = filepath("https://sub.example.com/some/page");
+        assert_eq!(
+            path.components()
+                .next()
+                .unwrap()
+                .as_os_str()
+                .to_string_lossy(),
+            "sub.example.com"
+        );
+        assert_eq!(
+            filepath_string("https://example.com"),
+            "example.com/index.html"
+        );
+    }
+}
+
+#[cfg(test)]
+mod http_css_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc as StdArc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn test_clients() -> (reqwest::Client, reqwest::Client) {
+        let build = || {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap()
+        };
+        (build(), build())
+    }
+
+    fn local_domain_match() -> DomainMatch {
+        DomainMatch::Exact("127.0.0.1".to_string())
+    }
+
+    fn expect_downloaded(outcome: DownloadOutcome) -> Downloaded {
+        match outcome {
+            DownloadOutcome::Downloaded(d) => d,
+            _ => panic!("expected downloaded outcome"),
+        }
+    }
+
+    async fn start_test_server() -> (String, StdArc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = StdArc::new(AtomicUsize::new(0));
+        let hits_in_server = hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_in_server.fetch_add(1, AtomicOrdering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = match socket.read(&mut chunk).await {
+                            Ok(0) => return,
+                            Ok(n) => n,
+                            Err(_) => return,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                        if buf.len() > 16384 {
+                            return;
+                        }
+                    }
+
+                    let request = String::from_utf8_lossy(&buf);
+                    let path = request.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, reason, content_type, body, location): (
+                        u16,
+                        &str,
+                        &str,
+                        &str,
+                        Option<&str>,
+                    ) = match path {
+                        "/ok" => (200, "OK", "text/html", "ok-body", None),
+                        "/missing" => (404, "Not Found", "text/html", "missing-body", None),
+                        "/error" => (
+                            500,
+                            "Internal Server Error",
+                            "text/html",
+                            "error-body",
+                            None,
+                        ),
+                        "/redirect301" => (
+                            301,
+                            "Moved Permanently",
+                            "text/plain",
+                            "",
+                            Some("/redirect302"),
+                        ),
+                        "/redirect302" => (302, "Found", "text/plain", "", Some("/final")),
+                        "/final" => (200, "OK", "text/html", "final-body", None),
+                        "/external" => (
+                            302,
+                            "Found",
+                            "text/plain",
+                            "",
+                            Some("https://other.example.com/secret"),
+                        ),
+                        _ => (404, "Not Found", "text/plain", "unknown", None),
+                    };
+
+                    let mut response = format!(
+                        "HTTP/1.1 {} {}\r\ncontent-length: {}\r\nconnection: close\r\ncontent-type: {}\r\n",
+                        status,
+                        reason,
+                        body.len(),
+                        content_type
+                    );
+                    if let Some(location) = location {
+                        response.push_str(&format!("location: {}\r\n", location));
+                    }
+                    response.push_str("\r\n");
+                    response.push_str(body);
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://{}", addr), hits)
+    }
+
+    async fn download(base: &str, path: &str) -> DownloadOutcome {
+        let (client, onion_client) = test_clients();
+        let url = format!("{}{}", base, path);
+        download_url(&client, &onion_client, &url, &local_domain_match(), None)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn css_urls_are_extracted_case_insensitively() {
+        let css = r#"
+@import "import-double.css";
+@import 'import-single.css';
+@import url("import-url-double.css");
+@IMPORT url('import-url-single.css');
+@import url(import-url-bare.css);
+.a { background-image: url(image.png); }
+.b { background-image: URL('upper.png'); }
+.c { background-image: Url( "mixed.png" ); }
+"#;
+        let urls = extract_css_urls(css);
+        for expected in [
+            "import-double.css",
+            "import-single.css",
+            "import-url-double.css",
+            "import-url-single.css",
+            "import-url-bare.css",
+            "image.png",
+            "upper.png",
+            "mixed.png",
+        ] {
+            assert!(
+                urls.iter().any(|u| u == expected),
+                "missing {} in {:?}",
+                expected,
+                urls
+            );
+        }
+        assert_eq!(
+            urls.iter()
+                .filter(|u| u.as_str() == "import-url-double.css")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn meta_refresh_is_case_insensitive() {
+        let base = url::Url::parse("https://example.com/start").unwrap();
+        let dm = DomainMatch::Exact("example.com".to_string());
+        let html = r#"
+<meta http-equiv="REFRESH" content="0; URL=/next">
+<meta http-equiv="Refresh" content="0; url='/quoted'">
+<meta http-equiv="refresh" content="0; Url=&quot;/double&quot;">
+"#;
+        let links = extract_links(html, &base, &dm);
+        for expected in [
+            "https://example.com/next",
+            "https://example.com/quoted",
+            "https://example.com/double",
+        ] {
+            assert!(
+                links.iter().any(|u| u == expected),
+                "missing {} in {:?}",
+                expected,
+                links
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_200_returns_status_and_final_url() {
+        let (base, _) = start_test_server().await;
+        let d = expect_downloaded(download(&base, "/ok").await);
+        assert_eq!(d.status, reqwest::StatusCode::OK);
+        assert_eq!(d.final_url.as_str(), format!("{}/ok", base));
+        assert_eq!(d.body.as_slice(), b"ok-body");
+    }
+
+    #[tokio::test]
+    async fn http_404_and_500_are_download_outcomes() {
+        let (base, _) = start_test_server().await;
+        for (path, status, body) in [
+            ("/missing", reqwest::StatusCode::NOT_FOUND, "missing-body"),
+            (
+                "/error",
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                "error-body",
+            ),
+        ] {
+            let d = expect_downloaded(download(&base, path).await);
+            assert_eq!(d.status, status);
+            assert_eq!(d.body.as_slice(), body.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn in_scope_redirects_return_final_url() {
+        let (base, hits) = start_test_server().await;
+        let d = expect_downloaded(download(&base, "/redirect301").await);
+        assert_eq!(d.status, reqwest::StatusCode::OK);
+        assert_eq!(d.final_url.as_str(), format!("{}/final", base));
+        assert_eq!(d.body.as_slice(), b"final-body");
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn out_of_scope_redirect_is_not_followed() {
+        let (base, hits) = start_test_server().await;
+        match download(&base, "/external").await {
+            DownloadOutcome::OutOfScopeRedirect { status, target } => {
+                assert_eq!(status, reqwest::StatusCode::FOUND);
+                assert_eq!(target.as_str(), "https://other.example.com/secret");
+            }
+            _ => panic!("expected out-of-scope redirect"),
+        }
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod ethical_scrapemap_tests {
+    use super::*;
+    use clap::Parser;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn cli_defaults_ethical_off_and_accepts_scrapemap_and_map_alias() {
+        let default_args = Args::try_parse_from(["scrippiscrappa", "example.com"]).unwrap();
+        assert!(!default_args.ethical);
+        assert!(!default_args.scrapemap);
+        assert!(!default_args.common);
+
+        let flagged = Args::try_parse_from([
+            "scrippiscrappa",
+            "--ethical",
+            "--scrapemap",
+            "--common",
+            "example.com",
+        ])
+        .unwrap();
+        assert!(flagged.ethical);
+        assert!(flagged.scrapemap);
+        assert!(flagged.common);
+
+        let aliased = Args::try_parse_from(["scrippiscrappa", "--map", "example.com"]).unwrap();
+        assert!(aliased.scrapemap);
+    }
+
+    #[test]
+    fn common_paths_include_llms_files() {
+        let base = url::Url::parse("https://example.com/docs/intro").unwrap();
+        let urls = common_file_urls(&base);
+        assert!(urls.iter().any(|u| u == "https://example.com/llms.txt"));
+        assert!(urls
+            .iter()
+            .any(|u| u == "https://example.com/llms-full.txt"));
+    }
+
+    #[test]
+    fn robots_rules_respect_precedence_wildcards_anchors_and_specific_agent() {
+        let txt = r#"
+User-agent: *
+Disallow: /private/
+Allow: /private/public.html
+Disallow: /*.secret$
+Disallow: /tie
+Allow: /tie
+"#;
+        let rules = RobotsRules::parse(txt, "scrippiscrappa");
+        let check = |path: &str| {
+            rules.is_allowed(&url::Url::parse(&format!("https://example.com{}", path)).unwrap())
+        };
+
+        assert!(check("/"));
+        assert!(check("/robots.txt"));
+        assert!(!check("/private/data.json"));
+        assert!(check("/private/public.html"));
+        assert!(!check("/docs/file.secret"));
+        assert!(check("/docs/file.secret?v=1"));
+        assert!(check("/tie"));
+
+        let specific_txt = r#"
+User-agent: *
+Disallow: /
+
+User-agent: scrippiscrappa
+Disallow: /blocked/
+"#;
+        let specific = RobotsRules::parse(specific_txt, "scrippiscrappa");
+        assert!(specific.is_allowed(&url::Url::parse("https://example.com/ok").unwrap()));
+        assert!(!specific.is_allowed(&url::Url::parse("https://example.com/blocked/x").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn ethical_mode_enforces_robots_txt_including_redirects_while_default_ignores_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let robots_hits = Arc::new(AtomicUsize::new(0));
+        let robots_hits_srv = robots_hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let robots_hits_srv = robots_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, reason, body, loc): (u16, &str, &str, Option<&str>) = match path {
+                        "/robots.txt" => {
+                            robots_hits_srv.fetch_add(1, Ordering::SeqCst);
+                            (200, "OK", "User-agent: *\nDisallow: /secret/\n", None)
+                        }
+                        "/secret/page" => (200, "OK", "secret-body", None),
+                        "/go-secret" => (302, "Found", "", Some("/secret/page")),
+                        "/public" => (200, "OK", "public-body", None),
+                        _ => (404, "Not Found", "missing", None),
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {} {}\r\ncontent-length: {}\r\nconnection: close\r\ncontent-type: text/plain\r\n",
+                        status,
+                        reason,
+                        body.len()
+                    );
+                    if let Some(loc) = loc {
+                        resp.push_str(&format!("location: {}\r\n", loc));
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(body);
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let dm = DomainMatch::Exact("127.0.0.1".to_string());
+        let base = format!("http://{}", addr);
+
+        // Default (robots = None) ignores robots.txt and downloads /secret/page
+        let default_res = download_url(
+            &client,
+            &client,
+            &format!("{}/secret/page", base),
+            &dm,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(default_res, DownloadOutcome::Downloaded(_)));
+        assert_eq!(robots_hits.load(Ordering::SeqCst), 0);
+
+        // --ethical enforces robots.txt, caching it across requests and redirect hops
+        let cache = RobotsCache::new();
+        let blocked = download_url(
+            &client,
+            &client,
+            &format!("{}/secret/page", base),
+            &dm,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            blocked,
+            DownloadOutcome::DisallowedByRobots { .. }
+        ));
+
+        let blocked_redir = download_url(
+            &client,
+            &client,
+            &format!("{}/go-secret", base),
+            &dm,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            blocked_redir,
+            DownloadOutcome::DisallowedByRobots { .. }
+        ));
+
+        let allowed = download_url(
+            &client,
+            &client,
+            &format!("{}/public", base),
+            &dm,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(allowed, DownloadOutcome::Downloaded(_)));
+        assert_eq!(robots_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn scrapemap_hashes_and_merkle_tree_detect_tampering() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(format_utc_iso8601(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+
+        let files = vec![
+            ScrapeFileEntry {
+                url: "https://example.com/".to_string(),
+                final_url: "https://example.com/".to_string(),
+                path: "example.com/index.html".to_string(),
+                status: 200,
+                content_type: "text/html".to_string(),
+                kind: "html".to_string(),
+                size: 5,
+                sha256: sha256_hex(b"hello"),
+                depth: 0,
+                redirected: false,
+            },
+            ScrapeFileEntry {
+                url: "https://example.com/assets/app.js".to_string(),
+                final_url: "https://example.com/assets/app.js".to_string(),
+                path: "example.com/assets/app.js".to_string(),
+                status: 200,
+                content_type: "application/javascript".to_string(),
+                kind: "script".to_string(),
+                size: 3,
+                sha256: sha256_hex(b"abc"),
+                depth: 1,
+                redirected: false,
+            },
+        ];
+
+        let (integrity_a, tree_a) = build_integrity_and_tree("example.com", &files);
+        let (integrity_b, tree_b) = build_integrity_and_tree("example.com", &files);
+        assert_eq!(integrity_a.file_count, 2);
+        assert_eq!(integrity_a.total_bytes, 8);
+        assert_eq!(integrity_a.manifest_hash, integrity_b.manifest_hash);
+        assert_eq!(integrity_a.tree_hash, integrity_b.tree_hash);
+        assert_eq!(integrity_a.tree_hash, tree_a.sha256);
+        assert_eq!(tree_a.file_count, Some(2));
+        assert_eq!(tree_a.size, 8);
+        assert_eq!(tree_a.sha256, tree_b.sha256);
+
+        let mut tampered = files.clone();
+        tampered[1].sha256 = sha256_hex(b"abd");
+        let (integrity_tampered, tree_tampered) =
+            build_integrity_and_tree("example.com", &tampered);
+        assert_ne!(integrity_a.manifest_hash, integrity_tampered.manifest_hash);
+        assert_ne!(integrity_a.tree_hash, integrity_tampered.tree_hash);
+        assert_ne!(tree_a.sha256, tree_tampered.sha256);
+    }
 }
