@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="Scrippiscrappa.Engine/Scrippiscrappa.Engine.csproj" />
+  <Project Path="Scrippiscrappa.SmokeTest/Scrippiscrappa.SmokeTest.csproj" />
+  <Project Path="Scrippiscrappa.WinUI/Scrippiscrappa.WinUI.csproj" />
+</Solution>

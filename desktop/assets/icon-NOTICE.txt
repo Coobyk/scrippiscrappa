@@ -1,0 +1,6 @@
+The application icon is derived from the Material Design Icons "shark-fin"
+icon by the Pictogrammers icon group, licensed under the Apache License 2.0.
+It has been recolored and composed on a dark rounded background.
+
+License: https://www.apache.org/licenses/LICENSE-2.0
+Source: https://github.com/Templarian/MaterialDesign

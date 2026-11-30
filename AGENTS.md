@@ -6,7 +6,8 @@ A fast, concurrent website scraper written in Rust.
 
 - **Language**: Rust (Edition 2021)
 - **Build System**: Cargo
-- **Primary Dependencies**: clap, reqwest, tokio, scraper, url, anyhow, zip
+- **Primary Dependencies**: clap, reqwest, tokio, scraper, url, anyhow, zip; the desktop app uses Rune
+- **Workspace members**: root CLI/library crate and `desktop/`
 
 ## Build Commands
 
@@ -29,11 +30,11 @@ cargo clean
 
 ## Testing
 
-This project currently has no test suite. If tests are added:
+The scraper library has unit and local HTTP integration tests:
 
 ```bash
 # Run all tests
-cargo test
+cargo test --locked
 
 # Run a single test
 cargo test test_name_here
@@ -155,9 +156,44 @@ if v.insert(link.clone()) {
 
 ```
 src/
-  main.rs          # Single file containing all application code
-Cargo.toml         # Dependencies and package config
+  lib.rs           # Reusable scraper engine, events, progress, tests
+  main.rs          # Thin CLI wrapper around the library
+desktop/
+  src/main.rs      # Native Rune desktop app
+winui/
+  Scrippiscrappa.WinUI/   # Native WinUI 3 desktop app (C#/.NET, Windows-only)
+  Scrippiscrappa.Engine/  # Shared engine-process integration (NDJSON protocol)
+  Scrippiscrappa.SmokeTest/ # Headless engine-integration smoke test
+Cargo.toml         # Workspace and shared package config
 .github/workflows/ # CI/CD pipeline
+```
+
+## Machine integration (`--json` mode)
+
+The CLI supports `--json`: NDJSON crawl events on stdout (`started`, `phase`,
+`item`, `progress`, `transfer`, `map_written`, `archive`, `finished`) for
+embedding the engine in other apps. Write any line to the child's stdin (or
+close stdin) to cancel gracefully — keep stdin open for the crawl's lifetime
+since EOF acts as a dead man's switch. The WinUI app drives the engine this way;
+when spawning it from a GUI process always use hidden-process flags
+(`CreateNoWindow`) or a console window pops up.
+
+## WinUI app
+
+Build and run (requires .NET SDK 10 + Windows App SDK 1.8 runtime, Windows-only):
+
+```
+cargo build --release --locked   # engine must exist first
+dotnet build winui/Scrippiscrappa.WinUI.slnx
+dotnet run --project winui/Scrippiscrappa.WinUI/Scrippiscrappa.WinUI.csproj
+```
+
+Desktop verification:
+
+```bash
+cargo run -p scrippiscrappa-desktop
+target/debug/scrippiscrappa-desktop.exe --scene running --snap shot.png --settle
+target/debug/scrippiscrappa-desktop.exe --list-scenes
 ```
 
 ## CLI Design (clap)

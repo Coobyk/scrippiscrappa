@@ -1,0 +1,9 @@
+[package]
+name = "scrippiscrappa-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+scrippiscrappa = { path = ".." }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cf78d499a57e67f68607215f23534d954ffdc438", features = ["native-file-dialog"] }
+tokio = { version = "1", features = ["full"] }

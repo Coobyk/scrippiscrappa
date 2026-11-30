@@ -24,3 +24,7 @@ target
 # Added by cargo
 
 /target
+
+# WinUI/.NET build artifacts
+winui/**/bin/
+winui/**/obj/
