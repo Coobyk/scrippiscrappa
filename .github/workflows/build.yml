@@ -1,27 +1,94 @@
-name: Build
+name: CI/CD
 
 on:
   push:
+    branches: [main]
     tags: [v*]
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  checks:
+    name: Format, clippy, and tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: checks
+
+      - name: Install Linux GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
   build:
-    permissions:
-      contents: read
+    name: ${{ matrix.artifact-os }}-${{ matrix.artifact-arch }} binaries
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
 
     strategy:
+      fail-fast: false
       matrix:
         include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact-os: windows
+            artifact-arch: x64
+            archive-ext: zip
+            binary-ext: .exe
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
+            artifact-os: linux
+            artifact-arch: x64
+            archive-ext: tar.gz
+            binary-ext: ""
+          - os: macos-15-intel
             target: x86_64-apple-darwin
+            artifact-os: macos
+            artifact-arch: x64
+            archive-ext: tar.gz
+            binary-ext: ""
           - os: macos-latest
             target: aarch64-apple-darwin
-
-    runs-on: ${{ matrix.os }}
+            artifact-os: macos
+            artifact-arch: arm64
+            archive-ext: tar.gz
+            binary-ext: ""
 
     steps:
       - uses: actions/checkout@v4
@@ -30,57 +97,208 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          components: rustfmt, clippy
 
-      - name: Check formatting
-        run: cargo fmt -- --check
-        shell: bash
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}
 
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
-        shell: bash
-
-      - name: Run tests
-        run: cargo test --locked
-        shell: bash
-
-      - name: Build release
-        run: cargo build --release --locked
-        shell: bash
-
-      - name: Rename binary
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
         run: |
-          mkdir -p upload
-          cp target/release/scrippiscrappa upload/scrippiscrappa-${{ matrix.os }}-${{ matrix.target }}
-        shell: bash
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev
 
-      - name: Upload artifact
+      - name: Determine package version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="dev"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build CLI
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p scrippiscrappa
+
+      - name: Package CLI archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          stage="dist/stage-cli"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/scrippiscrappa${{ matrix.binary-ext }}" "$stage/"
+          tar -czf "dist/scrippiscrappa-${version}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.${{ matrix.archive-ext }}" \
+            -C "$stage" "scrippiscrappa${{ matrix.binary-ext }}"
+
+      - name: Package CLI archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $stage = "dist/stage-cli"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/scrippiscrappa${{ matrix.binary-ext }}" $stage
+          Compress-Archive `
+            -Path "$stage/*" `
+            -DestinationPath "dist/scrippiscrappa-$version-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.${{ matrix.archive-ext }}" `
+            -Force
+
+      - name: Upload CLI artifact
         uses: actions/upload-artifact@v4
         with:
-          name: scrippiscrappa-${{ matrix.os }}-${{ matrix.target }}
-          path: upload/scrippiscrappa-${{ matrix.os }}-${{ matrix.target }}
+          name: scrippiscrappa-${{ steps.version.outputs.version }}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}
+          path: dist/scrippiscrappa-${{ steps.version.outputs.version }}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.${{ matrix.archive-ext }}
+          if-no-files-found: error
           retention-days: 30
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+      - name: Build desktop app
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}" -p scrippiscrappa-desktop
+
+      - name: Package desktop archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          stage="dist/stage-desktop"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/scrippiscrappa-desktop${{ matrix.binary-ext }}" "$stage/"
+          tar -czf "dist/scrippiscrappa-desktop-${version}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.${{ matrix.archive-ext }}" \
+            -C "$stage" "scrippiscrappa-desktop${{ matrix.binary-ext }}"
+
+      - name: Package desktop archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $stage = "dist/stage-desktop"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/scrippiscrappa-desktop${{ matrix.binary-ext }}" $stage
+          Compress-Archive `
+            -Path "$stage/*" `
+            -DestinationPath "dist/scrippiscrappa-desktop-$version-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.${{ matrix.archive-ext }}" `
+            -Force
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scrippiscrappa-desktop-${{ steps.version.outputs.version }}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}
+          path: dist/scrippiscrappa-desktop-${{ steps.version.outputs.version }}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.${{ matrix.archive-ext }}
+          if-no-files-found: error
+          retention-days: 30
+
+  winui:
+    name: WinUI 3 Windows app
+    if: github.event_name == 'push'
+    runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download artifacts
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: winui-engine
+
+      - name: Build Rust engine
+        run: cargo build --release --locked -p scrippiscrappa
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Determine package version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="dev"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish WinUI app
+        shell: pwsh
+        run: |
+          dotnet publish winui/Scrippiscrappa.WinUI/Scrippiscrappa.WinUI.csproj `
+            --configuration Release `
+            --runtime win-x64 `
+            --self-contained true `
+            -p:WindowsAppSDKSelfContained=true `
+            --output winui-publish
+
+      - name: Package WinUI archive
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/scrippiscrappa.exe winui-publish/scrippiscrappa.exe -Force
+          Compress-Archive `
+            -Path "winui-publish/*" `
+            -DestinationPath "dist/scrippiscrappa-winui-$version-windows-x64.zip" `
+            -Force
+
+      - name: Upload WinUI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scrippiscrappa-winui-${{ steps.version.outputs.version }}-windows-x64
+          path: dist/scrippiscrappa-winui-${{ steps.version.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, build, winui]
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          path: dist
           pattern: scrippiscrappa-*
           merge-multiple: true
 
-      - name: Create release
+      - name: List release files
+        run: ls -lh dist
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: scrippiscrappa v0.1.0
-          body: "Pre-built binaries for Linux and macOS"
-          files: artifacts/scrippiscrappa-*
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.zip
+            dist/*.tar.gz

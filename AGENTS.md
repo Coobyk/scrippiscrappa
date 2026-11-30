@@ -196,6 +196,36 @@ target/debug/scrippiscrappa-desktop.exe --scene running --snap shot.png --settle
 target/debug/scrippiscrappa-desktop.exe --list-scenes
 ```
 
+## CI/CD
+
+`.github/workflows/build.yml` is the single CI/CD pipeline. On pushes to `main` and pull requests it checks formatting, clippy, and the workspace test suite on Ubuntu. On pushes to `main` and `v*` tags it also builds release archives for:
+
+- the CLI on Windows x64, Linux x64, macOS x64, and macOS arm64
+- the Rune desktop app on the same four operating-system/architecture combinations
+- the self-contained WinUI 3 app on Windows x64
+
+Archives are uploaded as workflow artifacts and named
+`scrippiscrappa-<version>-<os>-<arch>.zip` (Windows) or `.tar.gz` (Unix) for the CLI,
+`scrippiscrappa-desktop-<version>-<os>-<arch>.zip`/`.tar.gz` for the Rune app, and
+`scrippiscrappa-winui-<version>-windows-x64.zip` for the WinUI publish output. `<version>` is
+the tag without its leading `v` for tag builds, or `dev` for branch builds.
+
+Linux GUI jobs install the system Wayland/X11 development packages needed by the Rune/winit
+dependency stack before compiling. The macOS x64 job uses the `macos-15-intel` runner because
+GitHub retired `macos-13`. The WinUI job first builds the Rust engine in release mode, then
+publishes with `WindowsAppSDKSelfContained=true` and copies `scrippiscrappa.exe` into the
+publish folder before zipping it.
+
+To cut a release:
+
+1. Bump both crate versions (`Cargo.toml` and `desktop/Cargo.toml`) and refresh `Cargo.lock`.
+2. Commit and push the change to `main`.
+3. Create and push a matching tag, for example `git tag v0.2.0 && git push origin v0.2.0`.
+
+Tag pushes build every archive, then the release job creates a GitHub Release named after the
+tag with generated release notes and all platform archives attached. Only the release job has
+`contents: write` permission.
+
 ## CLI Design (clap)
 
 - Use `#[derive(Parser)]` derive macro
