@@ -164,6 +164,10 @@ winui/
   Scrippiscrappa.WinUI/   # Native WinUI 3 desktop app (C#/.NET, Windows-only)
   Scrippiscrappa.Engine/  # Shared engine-process integration (NDJSON protocol)
   Scrippiscrappa.SmokeTest/ # Headless engine-integration smoke test
+packaging/
+  windows/installer/     # Independent Rust self-extracting installer workspace
+  windows/               # Windows installer/icon packaging scripts and .ico
+  macos/make-dmg.sh      # macOS .app + .dmg packaging for the Rune app
 Cargo.toml         # Workspace and shared package config
 .github/workflows/ # CI/CD pipeline
 ```
@@ -196,6 +200,25 @@ target/debug/scrippiscrappa-desktop.exe --scene running --snap shot.png --settle
 target/debug/scrippiscrappa-desktop.exe --list-scenes
 ```
 
+## OS installer packaging
+
+The Windows installer tooling is deliberately independent from the main Cargo workspace. Build and check it with its own manifest:
+
+```bash
+cargo build --release --locked --manifest-path packaging/windows/installer/Cargo.toml
+cargo test --locked --manifest-path packaging/windows/installer/Cargo.toml
+cargo clippy --all-targets --locked --manifest-path packaging/windows/installer/Cargo.toml -- -D warnings
+```
+
+`packaging/windows/scrippiscrappa.ico` is committed and can be regenerated locally on Windows with `packaging/windows/make-icon.ps1`; CI must not depend on icon-conversion tooling. After building the CLI, desktop app, and installer tools, the Windows packaging script publishes WinUI and creates setup executables, portable executables, and MSIs in `dist/`:
+
+```powershell
+dotnet tool install --global wix --version 4.0.6
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-windows-installers.ps1 -Version 0.2.1
+```
+
+The portable executables support a non-interactive verification mode, for example `scrippiscrappa-desktop-portable-0.2.1.exe --extract-only <dir>`. On macOS runners, `packaging/macos/make-dmg.sh <version> <desktop-binary> <output.dmg>` builds the `scrippiscrappa.app` bundle, generates the `.icns` with `sips`/`iconutil`, and creates the DMG with `hdiutil`.
+
 ## CI/CD
 
 `.github/workflows/build.yml` is the single CI/CD pipeline. On pushes to `main` and pull requests it checks formatting, clippy, and the workspace test suite on Ubuntu. On pushes to `main` and `v*` tags it also builds release archives for:
@@ -203,28 +226,39 @@ target/debug/scrippiscrappa-desktop.exe --list-scenes
 - the CLI on Windows x64, Linux x64, macOS x64, and macOS arm64
 - the Rune desktop app on the same four operating-system/architecture combinations
 - the self-contained WinUI 3 app on Windows x64
+- Windows setup executables, portable executables, and MSIs for both GUI apps
+- macOS DMGs for the Rune desktop app on x64 and arm64
 
-Archives are uploaded as workflow artifacts and named
+Raw archives are uploaded as workflow artifacts and named
 `scrippiscrappa-<version>-<os>-<arch>.zip` (Windows) or `.tar.gz` (Unix) for the CLI,
 `scrippiscrappa-desktop-<version>-<os>-<arch>.zip`/`.tar.gz` for the Rune app, and
-`scrippiscrappa-winui-<version>-windows-x64.zip` for the WinUI publish output. `<version>` is
-the tag without its leading `v` for tag builds, or `dev` for branch builds.
+`scrippiscrappa-winui-<version>-windows-x64.zip` for the WinUI publish output. Installer artifacts are named
+`scrippiscrappa-winui-setup-<version>.exe`, `scrippiscrappa-winui-portable-<version>.exe`,
+`scrippiscrappa-winui-<version>.msi`, `scrippiscrappa-desktop-setup-<version>.exe`,
+`scrippiscrappa-desktop-portable-<version>.exe`, `scrippiscrappa-desktop-<version>.msi`, and
+`scrippiscrappa-desktop-<version>-macos-<arch>.dmg`. `<version>` is the tag without its leading
+`v` for tag builds, or `dev` for branch builds. Branch-build MSIs still use the numeric crate
+version internally because Windows Installer requires numeric product versions.
 
 Linux GUI jobs install the system Wayland/X11 development packages needed by the Rune/winit
 dependency stack before compiling. The macOS x64 job uses the `macos-15-intel` runner because
-GitHub retired `macos-13`. The WinUI job first builds the Rust engine in release mode, then
-publishes with `WindowsAppSDKSelfContained=true` and copies `scrippiscrappa.exe` into the
-publish folder before zipping it.
+GitHub retired `macos-13`. macOS jobs package the DMG immediately after building the desktop
+binary. The Windows installer job builds the Rust engine, desktop app, and independent installer
+workspace first, then publishes WinUI with `WindowsAppSDKSelfContained=true` and runs
+`packaging/windows/build-windows-installers.ps1`. The packaging script copies `scrippiscrappa.exe`
+into the WinUI payload, prunes non-en-US Windows App SDK satellite locale folders in the installer
+copy, and uses the WiX v4 dotnet tool for both MSIs. The raw WinUI zip is still produced from the
+unpruned publish tree.
 
 To cut a release:
 
-1. Bump both crate versions (`Cargo.toml` and `desktop/Cargo.toml`) and refresh `Cargo.lock`.
+1. Bump the crate versions (`Cargo.toml`, `desktop/Cargo.toml`, and `packaging/windows/installer/Cargo.toml`) and refresh both Cargo lockfiles.
 2. Commit and push the change to `main`.
-3. Create and push a matching tag, for example `git tag v0.2.0 && git push origin v0.2.0`.
+3. Create and push a matching tag, for example `git tag v0.2.1 && git push origin v0.2.1`.
 
-Tag pushes build every archive, then the release job creates a GitHub Release named after the
-tag with generated release notes and all platform archives attached. Only the release job has
-`contents: write` permission.
+Tag pushes build every archive and installer, then the release job creates a GitHub Release named
+after the tag with generated release notes and all platform artifacts attached. Only the release
+job has `contents: write` permission.
 
 ## CLI Design (clap)
 

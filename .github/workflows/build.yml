@@ -200,6 +200,17 @@ jobs:
             -DestinationPath "dist/scrippiscrappa-desktop-$version-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.${{ matrix.archive-ext }}" `
             -Force
 
+      - name: Package desktop DMG (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.version }}"
+          bash packaging/macos/make-dmg.sh \
+            "$version" \
+            "target/${{ matrix.target }}/release/scrippiscrappa-desktop" \
+            "dist/scrippiscrappa-desktop-${version}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.dmg"
+
       - name: Upload desktop artifact
         uses: actions/upload-artifact@v4
         with:
@@ -208,8 +219,17 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload desktop DMG artifact
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scrippiscrappa-desktop-${{ steps.version.outputs.version }}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}-dmg
+          path: dist/scrippiscrappa-desktop-${{ steps.version.outputs.version }}-${{ matrix.artifact-os }}-${{ matrix.artifact-arch }}.dmg
+          if-no-files-found: error
+          retention-days: 30
+
   winui:
-    name: WinUI 3 Windows app
+    name: WinUI and Windows installers
     if: github.event_name == 'push'
     runs-on: windows-latest
 
@@ -223,9 +243,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: winui-engine
+          workspaces: |
+            .
+            packaging/windows/installer
 
-      - name: Build Rust engine
-        run: cargo build --release --locked -p scrippiscrappa
+      - name: Build Rust engine and desktop app
+        run: |
+          cargo build --release --locked -p scrippiscrappa
+          cargo build --release --locked -p scrippiscrappa-desktop
+
+      - name: Build Windows installer tools
+        run: cargo build --release --locked --manifest-path packaging/windows/installer/Cargo.toml
 
       - name: Install .NET SDK
         uses: actions/setup-dotnet@v4
@@ -243,24 +271,23 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Publish WinUI app
+      - name: Install WiX MSI tooling
+        shell: pwsh
+        run: dotnet tool install --global wix --version 4.0.6
+
+      - name: Build Windows installers
         shell: pwsh
         run: |
-          dotnet publish winui/Scrippiscrappa.WinUI/Scrippiscrappa.WinUI.csproj `
-            --configuration Release `
-            --runtime win-x64 `
-            --self-contained true `
-            -p:WindowsAppSDKSelfContained=true `
-            --output winui-publish
+          powershell -NoProfile -ExecutionPolicy Bypass `
+            -File packaging/windows/build-windows-installers.ps1 `
+            -Version "${{ steps.version.outputs.version }}"
 
       - name: Package WinUI archive
         shell: pwsh
         run: |
           $version = "${{ steps.version.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/scrippiscrappa.exe winui-publish/scrippiscrappa.exe -Force
           Compress-Archive `
-            -Path "winui-publish/*" `
+            -Path "dist/windows-packaging/winui-publish/*" `
             -DestinationPath "dist/scrippiscrappa-winui-$version-windows-x64.zip" `
             -Force
 
@@ -269,6 +296,20 @@ jobs:
         with:
           name: scrippiscrappa-winui-${{ steps.version.outputs.version }}-windows-x64
           path: dist/scrippiscrappa-winui-${{ steps.version.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: scrippiscrappa-windows-installers-${{ steps.version.outputs.version }}
+          path: |
+            dist/scrippiscrappa-winui-setup-${{ steps.version.outputs.version }}.exe
+            dist/scrippiscrappa-winui-portable-${{ steps.version.outputs.version }}.exe
+            dist/scrippiscrappa-winui-${{ steps.version.outputs.version }}.msi
+            dist/scrippiscrappa-desktop-setup-${{ steps.version.outputs.version }}.exe
+            dist/scrippiscrappa-desktop-portable-${{ steps.version.outputs.version }}.exe
+            dist/scrippiscrappa-desktop-${{ steps.version.outputs.version }}.msi
           if-no-files-found: error
           retention-days: 30
 
@@ -302,3 +343,6 @@ jobs:
           files: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.exe
+            dist/*.msi
+            dist/*.dmg

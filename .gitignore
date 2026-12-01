@@ -28,3 +28,7 @@ target
 # WinUI/.NET build artifacts
 winui/**/bin/
 winui/**/obj/
+
+# Packaging output
+dist/
+winui-publish/
